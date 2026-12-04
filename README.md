@@ -96,7 +96,7 @@ SPARK/
 
 ### Optional Notion Integration
 
-Put your Notion database ID in `spark.config` and your integration secret in local `.env` (via `./install.sh --notion-secret`). Existing Notion cards, titles, descriptions, files, and views are never modified: `./spark inbox` lists unshelved cards one at a time without bulk-pulling, and `library`'s `post-commit` hook syncs only SPARK's 4 tracking properties (status, shelf link, approved pitch deck link, updated date) back to Notion.
+Put your Notion database ID in `spark.config` and your integration secret in local `.env` (via `./install.sh --notion-secret`). Existing Notion cards, titles, descriptions, files, page body notes, and views are never modified: `./spark inbox` lists unshelved cards one at a time without bulk-pulling, and `library`'s `post-commit` hook (or `./spark notion sync <idea-slug>`) syncs only SPARK's 6 tracking properties (status, shelf link, approved pitch deck link, updated date, 2–3 sentence summary derived from `spark.md`, and approved PDF/PPTX + selected non-Notion images via the Notion File Upload API).
 
 ---
 

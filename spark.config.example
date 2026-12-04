@@ -27,8 +27,13 @@ NOTION_ENABLED="false"
 NOTION_DATABASE_ID=""
 NOTION_TITLE_PROP=""
 NOTION_DESC_PROP=""
-# Optional custom names for the 4 SPARK tracking properties added to your Notion database:
+# Max file size (MB) uploaded via Notion File Upload API (default: 5 for Free plan; up to 20 on paid plans).
+# Files larger than this limit are skipped and linked via GitHub in Spark Summary instead.
+NOTION_MAX_FILE_MB="5"
+# Optional custom names for the 6 SPARK tracking properties added to your Notion database:
 # NOTION_PROP_STATUS="Spark Status"
 # NOTION_PROP_LINK="Shelf Link"
 # NOTION_PROP_DECK="Pitch Deck"
 # NOTION_PROP_UPDATED="Spark Updated"
+# NOTION_PROP_SUMMARY="Spark Summary"
+# NOTION_PROP_FILES="Spark Files"

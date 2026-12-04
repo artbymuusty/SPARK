@@ -192,8 +192,17 @@ else
 fi
 
 if [[ "$APPROVE" -eq 1 ]]; then
+  if [[ "$is_marp" -eq 1 ]]; then
+    # Also render approved PPTX into gitignored _exports/ strictly for Notion Spark Files upload (never committed to GitHub).
+    mkdir -p "${IDEA_DIR}/_exports"
+    run_marp "$ABS_INPUT" --pptx --allow-local-files -o "${IDEA_DIR}/_exports/pitch-deck.pptx"
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "${IDEA_DIR}/_exports/.deck-approved"
+  fi
   python3 "${SCRIPT_DIR}/sync-index.py" >/dev/null
   echo "Published approved pitch deck PDF: $OUT_FILE"
+  if [[ "$is_marp" -eq 1 ]]; then
+    echo "Prepared approved PPTX for Notion only (gitignored): ${IDEA_DIR}/_exports/pitch-deck.pptx"
+  fi
 else
   echo "Exported draft (gitignored): $OUT_FILE"
 fi

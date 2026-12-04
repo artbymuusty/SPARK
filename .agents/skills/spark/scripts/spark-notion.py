@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Generic Notion inbox & showcase sync for SPARK.
 
-Reads configuration from spark.config and NOTION_API_KEY from .env (with spark.config fallback).
+Reads non-secret settings from spark.config and NOTION_API_KEY from .env (with spark.config fallback).
 Never prints API keys, never touches unrelated Notion pages, never modifies existing user card
-fields (title, description, files, links, Status, CheckBox, or views), and never bulk-pulls cards.
+fields (title, description, text, files & media, status, URL, date, checkbox, or page body),
+and never bulk-pulls cards.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import subprocess
@@ -19,10 +22,15 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 NOTION_VERSION = "2022-06-28"
-MAX_ASSET_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_ASSET_BYTES = 5 * 1024 * 1024  # 5 MB download limit for pulled card assets
+DEFAULT_NOTION_MAX_FILE_MB = 5     # Default Notion Free plan upload limit (override via NOTION_MAX_FILE_MB)
+NOTION_SINGLE_PART_LIMIT = 20 * 1024 * 1024  # Notion API single_part upper bound (20 MB)
+NOTION_RICH_TEXT_LIMIT = 1950      # Stay safely inside Notion's 2000-char rich_text block limit
+
 VALID_STATUSES = [
     "Spark",
     "Grilling",
@@ -32,6 +40,18 @@ VALID_STATUSES = [
     "Parked",
     "Killed",
 ]
+
+
+class NotionPermissionError(RuntimeError):
+    """Raised on HTTP 403 / capability errors (e.g. missing Insert content for File Upload API)."""
+
+
+class NotionFileTooLargeError(RuntimeError):
+    """Raised when a file exceeds the configured Notion plan limit or API rejects with 413."""
+
+
+class NotionNetworkError(RuntimeError):
+    """Raised when Notion is unreachable or returns a transient 5xx error."""
 
 
 def load_kv_file(path: Path, expand: bool = True) -> dict[str, str]:
@@ -69,15 +89,39 @@ def get_prop_names(cfg: dict[str, str]) -> dict[str, str]:
         "link": cfg.get("NOTION_PROP_LINK") or ("Raf Linki" if is_tr else "Shelf Link"),
         "deck": cfg.get("NOTION_PROP_DECK") or "Pitch Deck",
         "updated": cfg.get("NOTION_PROP_UPDATED") or ("Spark Güncelleme" if is_tr else "Spark Updated"),
+        "summary": cfg.get("NOTION_PROP_SUMMARY") or ("Spark Özeti" if is_tr else "Spark Summary"),
+        "files": cfg.get("NOTION_PROP_FILES") or ("Spark Dosyaları" if is_tr else "Spark Files"),
         "title": cfg.get("NOTION_TITLE_PROP") or "",
         "desc": cfg.get("NOTION_DESC_PROP") or "",
     }
+
+
+def get_max_upload_bytes(cfg: dict[str, str]) -> int:
+    raw = (cfg.get("NOTION_MAX_FILE_MB") or "").strip()
+    try:
+        mb = float(raw) if raw else float(DEFAULT_NOTION_MAX_FILE_MB)
+        if mb <= 0:
+            mb = float(DEFAULT_NOTION_MAX_FILE_MB)
+    except ValueError:
+        mb = float(DEFAULT_NOTION_MAX_FILE_MB)
+    return min(int(mb * 1024 * 1024), NOTION_SINGLE_PART_LIMIT)
 
 
 def resolve_library_root(spark_root: Path, cfg: dict[str, str]) -> Path:
     lib = cfg.get("LIBRARY_DIR") or "library"
     p = Path(lib)
     return p if p.is_absolute() else (spark_root / p).resolve()
+
+
+def _classify_http_error(code: int, method: str, path: str, body: str) -> RuntimeError:
+    lower = body.lower()
+    if code == 403 or "restricted_resource" in lower or "insufficient permissions" in lower or "capability" in lower:
+        return NotionPermissionError(f"Notion API HTTP {code} on {method} {path}: {body}")
+    if code == 413 or "file_too_large" in lower or "exceeds" in lower and "size" in lower:
+        return NotionFileTooLargeError(f"Notion API HTTP {code} on {method} {path}: {body}")
+    if code >= 500 or code == 429:
+        return NotionNetworkError(f"Notion API HTTP {code} on {method} {path}: {body}")
+    return RuntimeError(f"Notion API HTTP {code} on {method} {path}: {body}")
 
 
 def notion_request(token: str, method: str, path: str, body: dict | None = None) -> dict:
@@ -89,13 +133,80 @@ def notion_request(token: str, method: str, path: str, body: dict | None = None)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         msg = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Notion API HTTP {exc.code} on {method} {path}: {msg}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Notion API unreachable: {exc.reason}") from exc
+        raise _classify_http_error(exc.code, method, path, msg) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise NotionNetworkError(f"Notion API unreachable: {exc}") from exc
+
+
+def build_multipart_file_body(field_name: str, filename: str, content_type: str, raw_bytes: bytes) -> tuple[bytes, str]:
+    boundary = f"----SparkNotionBoundary{uuid.uuid4().hex}"
+    safe_name = filename.replace('"', "")
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return head + raw_bytes + tail, f"multipart/form-data; boundary={boundary}"
+
+
+def upload_file_to_notion(token: str, file_path: Path, display_name: str, max_bytes: int) -> str:
+    """Upload a single file via Notion File Upload API (single_part) and return its file_upload id."""
+    size = file_path.stat().st_size
+    if size > max_bytes:
+        raise NotionFileTooLargeError(
+            f"{display_name} ({size / (1024 * 1024):.2f} MB) exceeds limit ({max_bytes / (1024 * 1024):.1f} MB)"
+        )
+
+    mime, _ = mimetypes.guess_type(display_name)
+    if not mime:
+        ext = file_path.suffix.lower()
+        mime = {
+            ".pdf": "application/pdf",
+            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+        }.get(ext, "application/octet-stream")
+
+    # Step 1: Create File Upload object
+    created = notion_request(
+        token,
+        "POST",
+        "/file_uploads",
+        {"mode": "single_part", "filename": display_name, "content_type": mime},
+    )
+    upload_id = created.get("id")
+    if not upload_id:
+        raise RuntimeError(f"Notion file_uploads response missing id for {display_name}")
+
+    # Step 2: Send binary content as multipart/form-data (never send application/json header here)
+    raw_bytes = file_path.read_bytes()
+    body, content_type_hdr = build_multipart_file_body("file", display_name, mime, raw_bytes)
+    send_path = f"/file_uploads/{upload_id}/send"
+    req = urllib.request.Request(f"https://api.notion.com/v1{send_path}", data=body, method="POST")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Notion-Version", NOTION_VERSION)
+    req.add_header("Content-Type", content_type_hdr)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            sent = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        msg = exc.read().decode("utf-8", errors="replace")
+        raise _classify_http_error(exc.code, "POST", send_path, msg) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise NotionNetworkError(f"Notion file upload unreachable: {exc}") from exc
+
+    if sent.get("status") not in ("uploaded", "pending"):
+        raise RuntimeError(f"Unexpected upload status for {display_name}: {sent.get('status')!r}")
+    return upload_id
 
 
 def plain_text(rich_list: list[dict]) -> str:
@@ -160,9 +271,7 @@ def render_blocks_markdown(token: str, block_id: str, depth: int = 0) -> list[st
             lines.append(f"{indent}- [{mark}] {text}")
         elif btype == "toggle" and text:
             lines.append(f"{indent}- {text}")
-        elif btype == "quote" and text:
-            lines.append(f"{indent}> {text}")
-        elif btype == "callout" and text:
+        elif btype in ("quote", "callout") and text:
             lines.append(f"{indent}> {text}")
         elif btype == "code" and text:
             lang = bobj.get("language") or ""
@@ -182,7 +291,6 @@ def render_blocks_markdown(token: str, block_id: str, depth: int = 0) -> list[st
 
 
 def extract_page_summary_text(page: dict, pnames: dict[str, str]) -> str:
-    """Fast property-only description lookup used for inbox listing and one-line summary."""
     props = page.get("properties", {})
     candidates = [pnames["desc"]] if pnames["desc"] else []
     candidates.extend(["Description", "Açıklama", "Summary", "Text"])
@@ -202,16 +310,12 @@ def build_raw_notes_markdown(
     downloaded: list[str] | None = None,
     ext_links: list[str] | None = None,
 ) -> tuple[str, str]:
-    """Collect verbatim Description, other rich_text fields (e.g. Text), URL fields, and page body notes.
-
-    Returns (one_line_summary, raw_notes_markdown_body). Strictly read-only on Notion.
-    """
+    """Collect verbatim Description, other rich_text fields (e.g. Text), URL fields, and page body notes."""
     props = page.get("properties", {})
-    spark_url_props = {pnames["link"], pnames["deck"]}
+    spark_managed_props = {pnames["link"], pnames["deck"], pnames["summary"], pnames["files"]}
     sections: list[str] = []
     primary_summary = ""
 
-    # 1. Primary description property first (if configured or named Description)
     desc_prop = pnames["desc"]
     if not desc_prop:
         for fallback in ("Description", "Açıklama", "Summary"):
@@ -227,9 +331,8 @@ def build_raw_notes_markdown(
             primary_summary = val
             sections.append(f"### {desc_prop}\n\n{val}")
 
-    # 2. All other non-empty rich_text properties (e.g., Text, Notes) verbatim
     for pname, pval in props.items():
-        if pname in seen_rich or pval.get("type") != "rich_text":
+        if pname in seen_rich or pname in spark_managed_props or pval.get("type") != "rich_text":
             continue
         val = plain_text(pval.get("rich_text", []))
         if val:
@@ -237,10 +340,9 @@ def build_raw_notes_markdown(
                 primary_summary = val
             sections.append(f"### {pname}\n\n{val}")
 
-    # 3. All non-empty user URL properties (excluding SPARK's own Raf Linki / Pitch Deck URLs)
     url_lines: list[str] = []
     for pname, pval in props.items():
-        if pname in spark_url_props or pval.get("type") != "url":
+        if pname in spark_managed_props or pval.get("type") != "url":
             continue
         u = (pval.get("url") or "").strip()
         if u:
@@ -249,7 +351,6 @@ def build_raw_notes_markdown(
         links_title = "### Bağlantılar" if is_tr else "### Links"
         sections.append(links_title + "\n\n" + "\n".join(url_lines))
 
-    # 4. Page body blocks verbatim
     body_lines = render_blocks_markdown(token, page["id"])
     if body_lines:
         body_title = "### Sayfa Gövdesi" if is_tr else "### Page Body"
@@ -257,7 +358,6 @@ def build_raw_notes_markdown(
             primary_summary = body_lines[0].lstrip("#>- 1234567890.[]x")
         sections.append(body_title + "\n\n" + "\n\n".join(body_lines))
 
-    # 5. Attachments / links
     if downloaded or ext_links:
         att_title = "### Ekler" if is_tr else "### Attachments"
         att_lines = [f"- [{Path(rel).name}]({rel})" for rel in (downloaded or [])]
@@ -328,6 +428,70 @@ def parse_frontmatter(text: str) -> dict[str, str]:
     return data
 
 
+def _clean_extracted_value(val: str) -> str:
+    val = re.sub(r"\s+", " ", val).strip()
+    if not val or val in ("-", "—"):
+        return ""
+    if val.startswith("<") and val.endswith(">"):
+        return ""
+    return val
+
+
+def derive_spark_summary(text: str, fm: dict[str, str], is_tr: bool) -> str:
+    """Derive a concise 2-3 sentence summary strictly from spark.md (Problem -> For -> Monetization).
+
+    Never fabricates facts not present in spark.md.
+    """
+    # Extract Section 1 (Vision)
+    sec1 = re.search(r"^##\s+1\.\s+(?:Vizyon|Vision).*?(?=^##\s+2\.|\Z)", text, re.MULTILINE | re.DOTALL)
+    sec1_text = sec1.group(0) if sec1 else ""
+
+    problem = ""
+    audience = ""
+    for pat in (r"^\s*-\s+\*\*Problem:\*\*\s*(.+)$",):
+        m = re.search(pat, sec1_text, re.MULTILINE | re.IGNORECASE)
+        if m:
+            problem = _clean_extracted_value(m.group(1))
+    for pat in (r"^\s*-\s+\*\*(?:Kimin İçin|Who It Is For|Hedef Kitle):\*\*\s*(.+)$",):
+        m = re.search(pat, sec1_text, re.MULTILINE | re.IGNORECASE)
+        if m:
+            audience = _clean_extracted_value(m.group(1))
+
+    # Extract Revenue Streams from Section 2 (Lean Canvas table)
+    sec2 = re.search(r"^##\s+2\.\s+(?:İş Modeli|Business Model).*?(?=^##\s+3\.|\Z)", text, re.MULTILINE | re.DOTALL)
+    sec2_text = sec2.group(0) if sec2 else ""
+    revenue = ""
+    m_rev = re.search(
+        r"^\|\s*\*\*(?:Gelir Akışları|Revenue Streams)\*\*\s*\|\s*([^|]+?)\s*\|",
+        sec2_text,
+        re.MULTILINE | re.IGNORECASE,
+    )
+    if m_rev:
+        revenue = _clean_extracted_value(m_rev.group(1))
+
+    parts: list[str] = []
+    if is_tr:
+        if problem:
+            parts.append(f"Problem: {problem.rstrip('.')}.")
+        if audience:
+            parts.append(f"Kimin için: {audience.rstrip('.')}.")
+        if revenue:
+            parts.append(f"Gelir modeli: {revenue.rstrip('.')}.")
+    else:
+        if problem:
+            parts.append(f"Problem: {problem.rstrip('.')}.")
+        if audience:
+            parts.append(f"For: {audience.rstrip('.')}.")
+        if revenue:
+            parts.append(f"Revenue: {revenue.rstrip('.')}.")
+
+    if parts:
+        return " ".join(parts)
+
+    fallback = _clean_extracted_value(fm.get("ozet") or fm.get("summary") or "")
+    return fallback
+
+
 def get_github_base_url(library_root: Path) -> str:
     try:
         out = subprocess.check_output(
@@ -349,8 +513,19 @@ def sanitize_filename(name: str, fallback: str) -> str:
     return safe or fallback
 
 
-def download_card_assets(token: str, page: dict, assets_dir: Path) -> tuple[list[str], list[str]]:
-    """Download images & PDFs <= 5 MB into assets_dir; return (downloaded_relpaths, external_links)."""
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_card_assets(token: str, page: dict, assets_dir: Path) -> tuple[list[str], list[str], list[str]]:
+    """Download images & PDFs <= 5 MB into assets_dir.
+
+    Returns (downloaded_relpaths, external_links, downloaded_basenames).
+    """
     files_to_check: list[tuple[str, str]] = []
 
     for pval in page.get("properties", {}).values():
@@ -378,6 +553,7 @@ def download_card_assets(token: str, page: dict, assets_dir: Path) -> tuple[list
         pass
 
     downloaded: list[str] = []
+    basenames: list[str] = []
     links_only: list[str] = []
     seen_urls: set[str] = set()
 
@@ -409,10 +585,120 @@ def download_card_assets(token: str, page: dict, assets_dir: Path) -> tuple[list
                 dest = assets_dir / safe_name
                 dest.write_bytes(buf)
                 downloaded.append(f"assets/{safe_name}")
+                basenames.append(safe_name)
         except Exception:
             links_only.append(f"[{raw_name}]({url})")
 
-    return downloaded, links_only
+    return downloaded, links_only, basenames
+
+
+def collect_showcase_files(
+    idea_dir: Path,
+    slug: str,
+    fm: dict[str, str],
+    page: dict,
+    pnames: dict[str, str],
+    gh_base: str,
+) -> list[tuple[str, Path, str | None]]:
+    """Determine files to sync into Notion 'Spark Dosyaları'.
+
+    Returns list of (display_name, local_path, github_fallback_url).
+    - Approved pitch-deck.pdf (in shelf/<slug>/)
+    - Approved pitch-deck.pptx (in shelf/<slug>/_exports/ when .deck-approved marker exists)
+    - Selected images (frontmatter spark_files / notion_assets) OR images under assets/ referenced in pitch-deck.md,
+      strictly excluding any image that originally came from Notion (no duplicates).
+    """
+    candidates: list[tuple[str, Path, str | None]] = []
+    seen_names: set[str] = set()
+
+    # Collect Notion-origin filenames so they are NEVER re-uploaded back to Notion
+    notion_origin: set[str] = set()
+    raw_origin = fm.get("notion_origin_assets") or ""
+    for item in re.split(r"[,;]", raw_origin):
+        cleaned = Path(item.strip()).name.lower()
+        if cleaned:
+            notion_origin.add(cleaned)
+
+    spark_files_prop = pnames["files"]
+    for pname, pval in page.get("properties", {}).items():
+        if pname == spark_files_prop or pval.get("type") != "files":
+            continue
+        for item in pval.get("files", []):
+            n = Path(item.get("name") or "").name.lower()
+            if n:
+                notion_origin.add(n)
+
+    # 1. Approved pitch-deck.pdf
+    pdf_path = idea_dir / "pitch-deck.pdf"
+    if pdf_path.is_file():
+        pdf_gh = f"{gh_base}/blob/main/shelf/{slug}/pitch-deck.pdf" if gh_base else None
+        candidates.append(("pitch-deck.pdf", pdf_path, pdf_gh))
+        seen_names.add("pitch-deck.pdf")
+
+    # 2. Approved pitch-deck.pptx (Notion-only, stays in gitignored _exports/)
+    pptx_path = idea_dir / "_exports" / "pitch-deck.pptx"
+    approved_marker = idea_dir / "_exports" / ".deck-approved"
+    if pptx_path.is_file() and (approved_marker.is_file() or pdf_path.is_file()):
+        candidates.append(("pitch-deck.pptx", pptx_path, None))
+        seen_names.add("pitch-deck.pptx")
+
+    # 3. Explicitly selected assets from frontmatter + images referenced in pitch-deck.md
+    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+    selected_relpaths: list[str] = []
+
+    for key in ("notion_assets", "spark_assets", "spark_files"):
+        raw = fm.get(key) or ""
+        for part in re.split(r"[,;]", raw):
+            part = part.strip()
+            if part:
+                selected_relpaths.append(part)
+
+    deck_md = idea_dir / "pitch-deck.md"
+    if deck_md.is_file():
+        deck_text = deck_md.read_text(encoding="utf-8")
+        for m in re.finditer(r"(?:!\[[^\]]*\]\(([^)]+)\)|src=[\"']([^\"']+)[\"'])", deck_text):
+            ref = (m.group(1) or m.group(2) or "").strip()
+            if ref.startswith("./"):
+                ref = ref[2:]
+            if ref.startswith("assets/"):
+                selected_relpaths.append(ref)
+
+    assets_root = (idea_dir / "assets").resolve()
+    for rel in selected_relpaths:
+        rel_clean = rel.lstrip("./")
+        if not rel_clean.startswith("assets/"):
+            rel_clean = f"assets/{rel_clean}"
+        full = (idea_dir / rel_clean).resolve()
+        try:
+            full.relative_to(assets_root)
+        except ValueError:
+            continue
+        if not full.is_file() or full.suffix.lower() not in image_exts:
+            continue
+        if full.name.lower() in notion_origin:
+            continue
+        if full.name in seen_names:
+            continue
+        gh_url = f"{gh_base}/blob/main/shelf/{slug}/{rel_clean}" if gh_base else None
+        candidates.append((full.name, full, gh_url))
+        seen_names.add(full.name)
+
+    return candidates
+
+
+def load_sync_state(library_root: Path) -> dict:
+    state_file = library_root / ".git" / "notion-file-sync-state.json"
+    if not state_file.is_file():
+        return {}
+    try:
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_sync_state(library_root: Path, state: dict) -> None:
+    state_file = library_root / ".git" / "notion-file-sync-state.json"
+    state_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def cmd_inspect(spark_root: Path, cfg: dict[str, str], token: str) -> int:
@@ -454,10 +740,12 @@ def cmd_init_schema(spark_root: Path, cfg: dict[str, str], token: str, confirm: 
         pnames["link"]: {"url": {}},
         pnames["deck"]: {"url": {}},
         pnames["updated"]: {"date": {}},
+        pnames["summary"]: {"rich_text": {}},
+        pnames["files"]: {"files": {}},
     }
     to_add = {k: v for k, v in desired.items() if k not in existing}
     if not to_add:
-        print("All 4 SPARK properties already exist; no Notion changes needed.")
+        print("All 6 SPARK properties already exist; no Notion changes needed.")
         return 0
 
     notion_request(token, "PATCH", f"/databases/{db_id}", {"properties": to_add})
@@ -477,7 +765,7 @@ def get_unshelved_cards(token: str, db_id: str, pnames: dict[str, str]) -> list[
 
 def cmd_inbox(spark_root: Path, cfg: dict[str, str], token: str) -> int:
     if (cfg.get("NOTION_ENABLED") or "false").lower() != "true":
-        print("Notion inbox is disabled (set NOTION_ENABLED=\"true\" in spark.config to enable).")
+        print('Notion inbox is disabled (set NOTION_ENABLED="true" in spark.config to enable).')
         return 0
     db_id = cfg.get("NOTION_DATABASE_ID") or ""
     if not token or not db_id:
@@ -543,7 +831,8 @@ def cmd_pull(spark_root: Path, cfg: dict[str, str], token: str, selector: str, c
         return 1
 
     idea_dir.mkdir(parents=True, exist_ok=False)
-    downloaded, ext_links = download_card_assets(token, chosen, idea_dir / "assets")
+    downloaded, ext_links, origin_basenames = download_card_assets(token, chosen, idea_dir / "assets")
+    origin_csv = ", ".join(origin_basenames)
 
     is_tr = (cfg.get("LANGUAGE") or "en").lower().startswith("tr")
     primary_summary, raw_notes_md = build_raw_notes_markdown(
@@ -561,6 +850,7 @@ guncelleme: {today}
 ozet: "{one_line_summary}"
 proje: ""
 notion_page_id: "{chosen['id']}"
+notion_origin_assets: "{origin_csv}"
 ---
 
 # {title}
@@ -604,6 +894,7 @@ updated: {today}
 summary: "{one_line_summary}"
 project: ""
 notion_page_id: "{chosen['id']}"
+notion_origin_assets: "{origin_csv}"
 ---
 
 # {title}
@@ -671,7 +962,7 @@ def cmd_refresh(spark_root: Path, cfg: dict[str, str], token: str, slug: str) ->
     pnames = get_prop_names(cfg)
     is_tr = (cfg.get("LANGUAGE") or "en").lower().startswith("tr")
     page = notion_request(token, "GET", f"/pages/{page_id}")
-    downloaded, ext_links = download_card_assets(token, page, idea_dir / "assets")
+    downloaded, ext_links, _ = download_card_assets(token, page, idea_dir / "assets")
     _, raw_notes_md = build_raw_notes_markdown(
         token, page, pnames, is_tr, downloaded=downloaded, ext_links=ext_links
     )
@@ -692,81 +983,223 @@ def cmd_refresh(spark_root: Path, cfg: dict[str, str], token: str, slug: str) ->
     return 0
 
 
-def cmd_sync_changed(spark_root: Path, cfg: dict[str, str], token: str, commit_ref: str) -> int:
+def sync_single_idea(
+    library_root: Path,
+    cfg: dict[str, str],
+    token: str,
+    slug: str,
+    pnames: dict[str, str],
+    gh_base: str,
+    existing_db_props: set[str],
+    sync_state: dict,
+    force_files: bool = False,
+) -> tuple[bool, list[str]]:
+    """Sync ONLY SPARK's 6 properties for one shelved idea to its linked Notion card.
+
+    Raises NotionPermissionError on 403/capability error (never silently swallowed),
+    and NotionNetworkError when Notion is offline/unreachable.
+    Returns (synced, warnings).
+    """
+    idea_dir = library_root / "shelf" / slug
+    spark_file = idea_dir / "spark.md"
+    if not spark_file.is_file():
+        return False, [f"shelf/{slug}/spark.md not found"]
+
+    text = spark_file.read_text(encoding="utf-8")
+    fm = parse_frontmatter(text)
+    page_id = fm.get("notion_page_id")
+    if not page_id:
+        return False, []
+
+    is_tr = (cfg.get("LANGUAGE") or "en").lower().startswith("tr")
+    status = fm.get("status") or fm.get("durum") or "Spark"
+    if status not in VALID_STATUSES:
+        status = "Spark"
+    updated = fm.get("updated") or fm.get("guncelleme") or dt.date.today().isoformat()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", updated):
+        updated = dt.date.today().isoformat()
+
+    shelf_url = f"{gh_base}/blob/main/shelf/{slug}/spark.md" if gh_base else None
+    has_pdf = (idea_dir / "pitch-deck.pdf").is_file()
+    deck_url = f"{gh_base}/blob/main/shelf/{slug}/pitch-deck.pdf" if (gh_base and has_pdf) else None
+
+    summary_text = derive_spark_summary(text, fm, is_tr)
+    warnings: list[str] = []
+    oversized_notes: list[str] = []
+
+    props_payload: dict = {}
+    if pnames["status"] in existing_db_props:
+        props_payload[pnames["status"]] = {"select": {"name": status}}
+    if pnames["link"] in existing_db_props:
+        props_payload[pnames["link"]] = {"url": shelf_url}
+    if pnames["deck"] in existing_db_props:
+        props_payload[pnames["deck"]] = {"url": deck_url}
+    if pnames["updated"] in existing_db_props:
+        props_payload[pnames["updated"]] = {"date": {"start": updated}}
+
+    # Handle Spark Dosyaları (File Upload API) only when the property exists in Notion
+    if pnames["files"] in existing_db_props:
+        page = notion_request(token, "GET", f"/pages/{page_id}")
+        candidates = collect_showcase_files(idea_dir, slug, fm, page, pnames, gh_base)
+        current_sig = {name: file_sha256(path) for name, path, _ in candidates}
+        prev_sig = sync_state.get(slug, {}).get("files_sha256", {})
+
+        if force_files or current_sig != prev_sig:
+            max_bytes = get_max_upload_bytes(cfg)
+            uploaded_entries: list[dict] = []
+            for display_name, local_path, fallback_gh in candidates:
+                try:
+                    upload_id = upload_file_to_notion(token, local_path, display_name, max_bytes)
+                    uploaded_entries.append(
+                        {
+                            "name": display_name,
+                            "type": "file_upload",
+                            "file_upload": {"id": upload_id},
+                        }
+                    )
+                except NotionFileTooLargeError as exc:
+                    warnings.append(str(exc))
+                    if fallback_gh:
+                        oversized_notes.append(f"{display_name}: {fallback_gh}")
+                    else:
+                        oversized_notes.append(
+                            f"{display_name}: plan boyut sınırını aştı (yerel)"
+                            if is_tr
+                            else f"{display_name}: exceeds Notion plan upload limit (local only)"
+                        )
+            props_payload[pnames["files"]] = {"files": uploaded_entries}
+            sync_state.setdefault(slug, {})["files_sha256"] = current_sig
+
+    if oversized_notes:
+        suffix_label = "Büyük dosyalar (link): " if is_tr else "Oversized files (links): "
+        note_str = suffix_label + " | ".join(oversized_notes)
+        summary_text = f"{summary_text}\n\n{note_str}" if summary_text else note_str
+
+    if pnames["summary"] in existing_db_props:
+        trimmed = summary_text[:NOTION_RICH_TEXT_LIMIT]
+        props_payload[pnames["summary"]] = {
+            "rich_text": [{"type": "text", "text": {"content": trimmed}}] if trimmed else []
+        }
+
+    if not props_payload:
+        return False, ["No SPARK properties exist in Notion database yet (run ./spark notion init-schema --confirm)."]
+
+    notion_request(token, "PATCH", f"/pages/{page_id}", {"properties": props_payload})
+    return True, warnings
+
+
+def cmd_sync(
+    spark_root: Path,
+    cfg: dict[str, str],
+    token: str,
+    target_slug: str | None,
+    commit_ref: str,
+    interactive: bool,
+) -> int:
     if (cfg.get("NOTION_ENABLED") or "false").lower() != "true":
+        if interactive:
+            print('Notion sync is disabled (set NOTION_ENABLED="true" in spark.config).')
         return 0
     db_id = cfg.get("NOTION_DATABASE_ID") or ""
     if not token or not db_id:
+        if interactive:
+            print("ERROR: NOTION_API_KEY (.env) or NOTION_DATABASE_ID (spark.config) is missing.", file=sys.stderr)
+            return 1
         return 0
 
     library_root = resolve_library_root(spark_root, cfg)
     pending_file = library_root / ".git" / "notion-pending-sync"
     slugs: set[str] = set()
 
-    if pending_file.is_file():
-        for line in pending_file.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if s:
-                slugs.add(s)
-
-    try:
-        diff_out = subprocess.check_output(
-            ["git", "-C", str(library_root), "diff-tree", "--no-commit-id", "--name-only", "-r", commit_ref],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-        for path_str in diff_out.splitlines():
-            m = re.match(r"^shelf/([^/]+)/", path_str.strip())
-            if m:
-                slugs.add(m.group(1))
-    except subprocess.CalledProcessError:
-        pass
+    if target_slug:
+        slugs.add(target_slug)
+    else:
+        if pending_file.is_file():
+            for line in pending_file.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s:
+                    slugs.add(s)
+        try:
+            diff_out = subprocess.check_output(
+                ["git", "-C", str(library_root), "diff-tree", "--no-commit-id", "--name-only", "-r", commit_ref],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            for path_str in diff_out.splitlines():
+                m = re.match(r"^shelf/([^/]+)/", path_str.strip())
+                if m:
+                    slugs.add(m.group(1))
+        except subprocess.CalledProcessError:
+            pass
 
     if not slugs:
+        if interactive:
+            print("No shelf ideas to sync.")
         return 0
 
+    try:
+        db = notion_request(token, "GET", f"/databases/{db_id}")
+    except NotionPermissionError as exc:
+        print(f"PERMISSION ERROR: {exc}", file=sys.stderr)
+        print(
+            "Check Notion integration capabilities (Read + Update content; File Upload may also require Insert content).",
+            file=sys.stderr,
+        )
+        return 1 if interactive else 0
+    except NotionNetworkError as exc:
+        print(f"[{dt.datetime.now().isoformat(timespec='seconds')}] Notion offline, queued {sorted(slugs)}: {exc}")
+        existing_pending = set(pending_file.read_text(encoding="utf-8").splitlines()) if pending_file.is_file() else set()
+        merged = sorted(s for s in (existing_pending | slugs) if s.strip())
+        pending_file.write_text("\n".join(merged) + "\n", encoding="utf-8")
+        return 0
+
+    existing_db_props = set(db.get("properties", {}).keys())
     pnames = get_prop_names(cfg)
     gh_base = get_github_base_url(library_root)
+    sync_state = load_sync_state(library_root)
     still_pending: list[str] = []
 
     for slug in sorted(slugs):
-        spark_file = library_root / "shelf" / slug / "spark.md"
-        if not spark_file.is_file():
-            continue
-        text = spark_file.read_text(encoding="utf-8")
-        fm = parse_frontmatter(text)
-        page_id = fm.get("notion_page_id")
-        if not page_id:
-            continue
-
-        status = fm.get("status") or fm.get("durum") or "Spark"
-        if status not in VALID_STATUSES:
-            status = "Spark"
-        updated = fm.get("updated") or fm.get("guncelleme") or dt.date.today().isoformat()
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", updated):
-            updated = dt.date.today().isoformat()
-
-        shelf_url = f"{gh_base}/blob/main/shelf/{slug}/spark.md" if gh_base else None
-        has_pdf = (library_root / "shelf" / slug / "pitch-deck.pdf").is_file()
-        deck_url = f"{gh_base}/blob/main/shelf/{slug}/pitch-deck.pdf" if (gh_base and has_pdf) else None
-
-        # Update ONLY the 4 SPARK properties — never touch title, description, files, links, Status, CheckBox
-        props_payload: dict = {
-            pnames["status"]: {"select": {"name": status}},
-            pnames["link"]: {"url": shelf_url},
-            pnames["deck"]: {"url": deck_url},
-            pnames["updated"]: {"date": {"start": updated}},
-        }
         try:
-            notion_request(token, "PATCH", f"/pages/{page_id}", {"properties": props_payload})
-            print(f"[{dt.datetime.now().isoformat(timespec='seconds')}] Synced {slug} -> Notion ({status})")
+            synced, warnings = sync_single_idea(
+                library_root,
+                cfg,
+                token,
+                slug,
+                pnames,
+                gh_base,
+                existing_db_props,
+                sync_state,
+                force_files=bool(target_slug),
+            )
+            for w in warnings:
+                print(f"WARNING ({slug}): {w}", file=sys.stderr)
+            if synced:
+                print(f"[{dt.datetime.now().isoformat(timespec='seconds')}] Synced {slug} -> Notion")
+        except NotionPermissionError as exc:
+            # Stop immediately and surface exact permission error (do not silently swallow!)
+            print(f"PERMISSION ERROR ({slug}): {exc}", file=sys.stderr)
+            print(
+                "Notion File Upload returned a permission error. Enable 'Insert content' on your Notion integration and re-run ./spark notion sync "
+                + slug,
+                file=sys.stderr,
+            )
+            save_sync_state(library_root, sync_state)
+            return 1
+        except NotionNetworkError as exc:
+            print(f"[{dt.datetime.now().isoformat(timespec='seconds')}] Deferred {slug} (offline): {exc}")
+            still_pending.append(slug)
         except RuntimeError as exc:
-            print(f"[{dt.datetime.now().isoformat(timespec='seconds')}] Deferred {slug}: {exc}")
+            print(f"ERROR ({slug}): {exc}", file=sys.stderr)
+            if interactive:
+                save_sync_state(library_root, sync_state)
+                return 1
             still_pending.append(slug)
 
+    save_sync_state(library_root, sync_state)
     if still_pending:
         pending_file.write_text("\n".join(still_pending) + "\n", encoding="utf-8")
-    elif pending_file.is_file():
+    elif not target_slug and pending_file.is_file():
         pending_file.unlink()
     return 0
 
@@ -777,7 +1210,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("inspect", help="Read-only inspection of configured Notion database")
-    p_init = sub.add_parser("init-schema", help="Add the 4 SPARK properties to the Notion database")
+    p_init = sub.add_parser("init-schema", help="Add SPARK properties to the Notion database")
     p_init.add_argument("--confirm", action="store_true", help="Explicit confirmation required to patch Notion schema")
 
     sub.add_parser("inbox", help="List unshelved Notion cards (read-only)")
@@ -789,8 +1222,12 @@ def main() -> int:
     p_ref = sub.add_parser("refresh", help="Manually pull latest Notion raw notes for a shelved idea")
     p_ref.add_argument("slug", help="Idea folder slug under library/shelf/")
 
-    p_sync = sub.add_parser("sync-changed", help="Sync 4 SPARK showcase properties for ideas changed in a commit")
-    p_sync.add_argument("--commit", default="HEAD", help="Git commit ref in library/ (default: HEAD)")
+    p_sync = sub.add_parser("sync", help="Manually sync one idea (or latest changed ideas) to Notion showcase")
+    p_sync.add_argument("slug", nargs="?", default=None, help="Optional idea folder slug under library/shelf/")
+    p_sync.add_argument("--commit", default="HEAD", help="Git commit ref when slug is omitted (default: HEAD)")
+
+    p_hook = sub.add_parser("sync-changed", help="Post-commit hook mode: sync changed shelf ideas to Notion")
+    p_hook.add_argument("--commit", default="HEAD", help="Git commit ref in library/ (default: HEAD)")
 
     args = parser.parse_args()
     cfg, token = load_runtime(spark_root)
@@ -805,8 +1242,10 @@ def main() -> int:
         return cmd_pull(spark_root, cfg, token, args.selector, args.slug)
     if args.cmd == "refresh":
         return cmd_refresh(spark_root, cfg, token, args.slug)
+    if args.cmd == "sync":
+        return cmd_sync(spark_root, cfg, token, args.slug, args.commit, interactive=True)
     if args.cmd == "sync-changed":
-        return cmd_sync_changed(spark_root, cfg, token, args.commit)
+        return cmd_sync(spark_root, cfg, token, None, args.commit, interactive=False)
     return 1
 
 

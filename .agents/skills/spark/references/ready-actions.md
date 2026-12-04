@@ -21,11 +21,11 @@ After the user chooses an option in Step 6, execute only the selected branch.
    ./spark export <LIBRARY_DIR>/shelf/<idea-slug>/pitch-deck.md pdf
    ./spark export <LIBRARY_DIR>/shelf/<idea-slug>/pitch-deck.md pptx
    ```
-5. **Approved final PDF rule:** Only after the user explicitly approves the deck, export and commit the final PDF on the shelf (overwriting any previous approved version, max 15 MB; PPTX is never committed):
+5. **Approved final deck rule:** Only after the user explicitly approves the deck, export the final PDF on the shelf (overwriting any previous approved version, max 15 MB) and prepare the Notion-only PPTX in `_exports/` (PPTX is never committed to GitHub):
    ```bash
    ./spark export <LIBRARY_DIR>/shelf/<idea-slug>/pitch-deck.md pdf --approve
    ```
-   Then commit in `<LIBRARY_DIR>/`: `spark(<idea-slug>): Ready — approved pitch deck published`.
+   Then commit in `<LIBRARY_DIR>/`: `spark(<idea-slug>): Ready — approved pitch deck published` (when Notion is enabled, `post-commit` or `./spark notion sync <idea-slug>` uploads both approved `pitch-deck.pdf` and `pitch-deck.pptx` — plus selected/deck-referenced non-Notion images — to `Spark Files`, replacing earlier versions).
 
 ## Option B — Convert to a Project (`Ready` → `Graduated`)
 

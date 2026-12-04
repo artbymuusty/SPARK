@@ -57,13 +57,13 @@ Ask one question:
      - **(2) Create a new SPARK idea gallery from template**
   2. Give concise setup instructions for Notion permissions:
      1. Open `https://www.notion.so/profile/integrations` and create an **Internal Integration**.
-     2. Recommended capabilities: enable **Read content** and **Update content**; keep **Comments** and **User information** OFF (enable **Insert content** only if creating a new gallery).
+     2. Recommended capabilities: enable **Read content** and **Update content**; keep **Comments** and **User information** OFF (enable **Insert content** if creating a new gallery or uploading files to `Spark Files` via Notion File Upload API).
      3. Copy its Integration Secret, **do not paste it in chat** — run `./install.sh --notion-secret` in your terminal to save it via a hidden prompt into local `.env` (`chmod 600`).
      4. Open your target Notion database (or parent page for option 2), click `...` → **Connections**, and connect **only** that database/page (never share unrelated pages).
   3. If **(1) existing database**:
      - Ask for the database ID (or link), write `NOTION_DATABASE_ID` into `spark.config`, and once `.env` has `NOTION_API_KEY`, run `./spark notion inspect` (read-only) to show the database's existing properties and card count.
      - Ask **which existing property holds the idea title** (`NOTION_TITLE_PROP`) and **which holds the description** (`NOTION_DESC_PROP`).
-     - State clearly: existing cards, titles, descriptions, files, links, views, and existing properties are **never** modified or deleted; add the 4 SPARK tracking properties (`Spark Status`, `Shelf Link`, `Pitch Deck`, `Spark Updated` — or localized equivalents) **only** after explicit user approval using `./spark notion init-schema --confirm`.
+     - State clearly: existing cards, titles, descriptions, files, links, views, and existing properties are **never** modified or deleted; add the 6 SPARK tracking properties (`Spark Status`, `Shelf Link`, `Pitch Deck`, `Spark Updated`, `Spark Summary`, `Spark Files` — or localized equivalents) **only** after explicit user approval using `./spark notion init-schema --confirm`.
 
 ## Step d — Run `./install.sh`
 

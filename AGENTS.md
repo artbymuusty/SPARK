@@ -17,7 +17,7 @@ Read `spark.config` at the workspace root (gitignored; defaults live in `spark.c
 - `PROJECTS_DIR`: Target directory for graduated projects (default: empty — ask the user before creating any project directory).
 - `LANGUAGE`: Preferred language for conversation and generated idea docs (default: `en`, or match the user's prompt language).
 - `ADDRESS_STYLE`: Preferred tone/address style (default: `neutral`).
-- `NOTION_ENABLED`, `NOTION_DATABASE_ID`, `NOTION_TITLE_PROP`, `NOTION_DESC_PROP`, `NOTION_PROP_STATUS`, `NOTION_PROP_LINK`, `NOTION_PROP_DECK`, `NOTION_PROP_UPDATED`: Optional non-secret Notion database mapping.
+- `NOTION_ENABLED`, `NOTION_DATABASE_ID`, `NOTION_TITLE_PROP`, `NOTION_DESC_PROP`, `NOTION_MAX_FILE_MB`, `NOTION_PROP_STATUS`, `NOTION_PROP_LINK`, `NOTION_PROP_DECK`, `NOTION_PROP_UPDATED`, `NOTION_PROP_SUMMARY`, `NOTION_PROP_FILES`: Optional non-secret Notion database mapping.
 
 ## Core Guardrails
 
@@ -36,8 +36,11 @@ Read `spark.config` at the workspace root (gitignored; defaults live in `spark.c
 - **Copyright discipline (`research/`):** Never paste full articles or source text; summarize in your own words and link to primary sources.
 - **Anonymity & zero PII (`interviews.md`):** Never record real interviewee names — anonymize as `P1`, `P2`, ... (or `K1`, `K2`, ... in Turkish); role and context are allowed, while phone numbers, emails, and addresses are strictly excluded.
 - **Notion invariants (when enabled):**
-  - Never modify, delete, or move existing user cards, titles, descriptions, files, links, existing status/checkbox fields, or database views/filters.
-  - Only the 4 SPARK tracking properties (`Spark Status`, `Shelf Link`, `Pitch Deck`, `Spark Updated` — or localized equivalents configured in `spark.config`) are added (once, with explicit approval) and updated automatically after commits.
+  - Never modify, delete, or move existing user cards, titles, descriptions, text fields, `Files & media`, existing URLs/dates/status/checkbox fields, page body notes, or database views/filters.
+  - Only SPARK's own 6 tracking properties (`Spark Status`, `Shelf Link`, `Pitch Deck`, `Spark Updated`, `Spark Summary`, `Spark Files` — or localized equivalents configured in `spark.config`) are added (once, with explicit approval) and updated by SPARK.
+  - `Spark Summary` is derived strictly from `spark.md` (Problem → Audience → Revenue) on stage-end commits — never fabricated.
+  - `Spark Files` receives approved `pitch-deck.pdf` (also on GitHub), approved `pitch-deck.pptx` (Notion-only, never committed to GitHub), and user-selected or pitch-deck-referenced images from `assets/` — excluding images that originally came from Notion. New approved versions replace old ones by name (no accumulation). Files exceeding `NOTION_MAX_FILE_MB` fall back to a GitHub link appended to `Spark Summary`.
+  - If Notion file upload returns a permission error (HTTP 403), stop and surface the error clearly (the integration may need `Insert content` enabled). If Notion is offline/unreachable, queue quietly and retry on the next commit.
   - Local Markdown in `<LIBRARY_DIR>/shelf/` is the source of truth: never auto-overwrite local notes if a Notion description is edited later; pull changes only when the user explicitly runs `./spark inbox --refresh <idea-slug>`.
 
 ## Git, Commit & Push Rules (`<LIBRARY_DIR>/` repo)
@@ -101,5 +104,6 @@ Read `spark.config` at the workspace root (gitignored; defaults live in `spark.c
 ./spark inbox --refresh <idea-slug>                                   # Manually refresh Notion description
 ./spark index                                                         # Regenerate library/INDEX.md
 ./spark export library/shelf/<idea-slug>/pitch-deck.md pdf            # Draft PDF -> _exports/ (gitignored)
-./spark export library/shelf/<idea-slug>/pitch-deck.md pdf --approve  # Approved final PDF -> shelf/<slug>/pitch-deck.pdf
+./spark export library/shelf/<idea-slug>/pitch-deck.md pdf --approve  # Approved PDF -> shelf/ + PPTX -> _exports/ for Notion
+./spark notion sync <idea-slug>                                       # Manually sync an idea's SPARK showcase fields to Notion
 ```
