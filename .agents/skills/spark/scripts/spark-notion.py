@@ -114,30 +114,161 @@ def extract_page_title(page: dict, configured_title_prop: str = "") -> str:
     return "Untitled"
 
 
-def extract_page_description(token: str, page: dict, configured_desc_prop: str = "", fetch_blocks: bool = False) -> str:
+def fetch_block_children(token: str, block_id: str) -> list[dict]:
+    blocks: list[dict] = []
+    cursor = None
+    while True:
+        qs = f"?page_size=100&start_cursor={cursor}" if cursor else "?page_size=100"
+        res = notion_request(token, "GET", f"/blocks/{block_id}/children{qs}")
+        blocks.extend(res.get("results", []))
+        if not res.get("has_more"):
+            break
+        cursor = res.get("next_cursor")
+    return blocks
+
+
+def render_blocks_markdown(token: str, block_id: str, depth: int = 0) -> list[str]:
+    """Read-only verbatim Markdown rendering of Notion page body blocks."""
+    if depth > 3:
+        return []
+    lines: list[str] = []
+    indent = "  " * depth
+    try:
+        blocks = fetch_block_children(token, block_id)
+    except RuntimeError:
+        return lines
+
+    for blk in blocks:
+        btype = blk.get("type", "")
+        bobj = blk.get(btype, {}) if isinstance(blk.get(btype), dict) else {}
+        text = plain_text(bobj.get("rich_text", [])) if "rich_text" in bobj else ""
+
+        if btype == "heading_1" and text:
+            lines.append(f"{indent}### {text}")
+        elif btype == "heading_2" and text:
+            lines.append(f"{indent}#### {text}")
+        elif btype == "heading_3" and text:
+            lines.append(f"{indent}##### {text}")
+        elif btype == "paragraph" and text:
+            lines.append(f"{indent}{text}")
+        elif btype == "bulleted_list_item" and text:
+            lines.append(f"{indent}- {text}")
+        elif btype == "numbered_list_item" and text:
+            lines.append(f"{indent}1. {text}")
+        elif btype == "to_do" and text:
+            mark = "x" if bobj.get("checked") else " "
+            lines.append(f"{indent}- [{mark}] {text}")
+        elif btype == "toggle" and text:
+            lines.append(f"{indent}- {text}")
+        elif btype == "quote" and text:
+            lines.append(f"{indent}> {text}")
+        elif btype == "callout" and text:
+            lines.append(f"{indent}> {text}")
+        elif btype == "code" and text:
+            lang = bobj.get("language") or ""
+            lines.append(f"{indent}```{lang}\n{text}\n{indent}```")
+        elif btype in ("bookmark", "embed", "link_preview"):
+            u = bobj.get("url") or ""
+            if u:
+                cap = plain_text(bobj.get("caption", []))
+                lines.append(f"{indent}- [{cap or u}]({u})")
+        elif btype == "divider":
+            lines.append(f"{indent}---")
+
+        if blk.get("has_children") and btype not in ("child_page", "child_database"):
+            lines.extend(render_blocks_markdown(token, blk["id"], depth + 1))
+
+    return lines
+
+
+def extract_page_summary_text(page: dict, pnames: dict[str, str]) -> str:
+    """Fast property-only description lookup used for inbox listing and one-line summary."""
     props = page.get("properties", {})
-    candidates = [configured_desc_prop] if configured_desc_prop else []
+    candidates = [pnames["desc"]] if pnames["desc"] else []
     candidates.extend(["Description", "Açıklama", "Summary", "Text"])
     for cname in candidates:
         if cname and cname in props and props[cname].get("type") == "rich_text":
             txt = plain_text(props[cname].get("rich_text", []))
             if txt:
                 return txt
-    if fetch_blocks:
-        try:
-            blocks = notion_request(token, "GET", f"/blocks/{page['id']}/children?page_size=50")
-            paras: list[str] = []
-            for blk in blocks.get("results", []):
-                btype = blk.get("type", "")
-                if btype in ("paragraph", "bulleted_list_item", "numbered_list_item", "quote", "callout"):
-                    t = plain_text(blk.get(btype, {}).get("rich_text", []))
-                    if t:
-                        paras.append(t)
-            if paras:
-                return "\n\n".join(paras)
-        except RuntimeError:
-            pass
     return ""
+
+
+def build_raw_notes_markdown(
+    token: str,
+    page: dict,
+    pnames: dict[str, str],
+    is_tr: bool,
+    downloaded: list[str] | None = None,
+    ext_links: list[str] | None = None,
+) -> tuple[str, str]:
+    """Collect verbatim Description, other rich_text fields (e.g. Text), URL fields, and page body notes.
+
+    Returns (one_line_summary, raw_notes_markdown_body). Strictly read-only on Notion.
+    """
+    props = page.get("properties", {})
+    spark_url_props = {pnames["link"], pnames["deck"]}
+    sections: list[str] = []
+    primary_summary = ""
+
+    # 1. Primary description property first (if configured or named Description)
+    desc_prop = pnames["desc"]
+    if not desc_prop:
+        for fallback in ("Description", "Açıklama", "Summary"):
+            if fallback in props and props[fallback].get("type") == "rich_text":
+                desc_prop = fallback
+                break
+
+    seen_rich: set[str] = set()
+    if desc_prop and desc_prop in props and props[desc_prop].get("type") == "rich_text":
+        val = plain_text(props[desc_prop].get("rich_text", []))
+        seen_rich.add(desc_prop)
+        if val:
+            primary_summary = val
+            sections.append(f"### {desc_prop}\n\n{val}")
+
+    # 2. All other non-empty rich_text properties (e.g., Text, Notes) verbatim
+    for pname, pval in props.items():
+        if pname in seen_rich or pval.get("type") != "rich_text":
+            continue
+        val = plain_text(pval.get("rich_text", []))
+        if val:
+            if not primary_summary:
+                primary_summary = val
+            sections.append(f"### {pname}\n\n{val}")
+
+    # 3. All non-empty user URL properties (excluding SPARK's own Raf Linki / Pitch Deck URLs)
+    url_lines: list[str] = []
+    for pname, pval in props.items():
+        if pname in spark_url_props or pval.get("type") != "url":
+            continue
+        u = (pval.get("url") or "").strip()
+        if u:
+            url_lines.append(f"- **{pname}:** {u}")
+    if url_lines:
+        links_title = "### Bağlantılar" if is_tr else "### Links"
+        sections.append(links_title + "\n\n" + "\n".join(url_lines))
+
+    # 4. Page body blocks verbatim
+    body_lines = render_blocks_markdown(token, page["id"])
+    if body_lines:
+        body_title = "### Sayfa Gövdesi" if is_tr else "### Page Body"
+        if not primary_summary:
+            primary_summary = body_lines[0].lstrip("#>- 1234567890.[]x")
+        sections.append(body_title + "\n\n" + "\n\n".join(body_lines))
+
+    # 5. Attachments / links
+    if downloaded or ext_links:
+        att_title = "### Ekler" if is_tr else "### Attachments"
+        att_lines = [f"- [{Path(rel).name}]({rel})" for rel in (downloaded or [])]
+        att_lines.extend(f"- {lnk}" for lnk in (ext_links or []))
+        sections.append(att_title + "\n\n" + "\n".join(att_lines))
+
+    if not sections:
+        empty = "_Notion kartında ek not bulunmuyor._" if is_tr else "_No raw notes recorded on the Notion card._"
+        return primary_summary, empty
+
+    return primary_summary, "\n\n".join(sections)
 
 
 def first_sentence(text: str, max_len: int = 120) -> str:
@@ -232,8 +363,8 @@ def download_card_assets(token: str, page: dict, assets_dir: Path) -> tuple[list
                     files_to_check.append((fname, url))
 
     try:
-        blocks = notion_request(token, "GET", f"/blocks/{page['id']}/children?page_size=50")
-        for idx, blk in enumerate(blocks.get("results", []), 1):
+        blocks = fetch_block_children(token, page["id"])
+        for idx, blk in enumerate(blocks, 1):
             btype = blk.get("type", "")
             if btype in ("image", "pdf", "file"):
                 bobj = blk.get(btype, {})
@@ -341,7 +472,6 @@ def get_unshelved_cards(token: str, db_id: str, pnames: dict[str, str]) -> list[
     if link_prop in existing_props:
         flt = {"property": link_prop, "url": {"is_empty": True}}
         return query_all_pages(token, db_id, flt)
-    # Property not created yet -> all cards are un-shelved (read-only preview)
     return query_all_pages(token, db_id)
 
 
@@ -367,7 +497,7 @@ def cmd_inbox(spark_root: Path, cfg: dict[str, str], token: str) -> int:
     print(f"Notion inbox ({len(cards)} unshelved cards):")
     for idx, page in enumerate(cards, 1):
         title = extract_page_title(page, pnames["title"])
-        desc = extract_page_description(token, page, pnames["desc"], fetch_blocks=False)
+        desc = extract_page_summary_text(page, pnames)
         snippet = first_sentence(desc)
         short_id = page["id"].replace("-", "")[:8]
         print(f"  {idx}. {title} — {snippet} [{short_id}]")
@@ -404,7 +534,6 @@ def cmd_pull(spark_root: Path, cfg: dict[str, str], token: str, selector: str, c
         return 1
 
     title = extract_page_title(chosen, pnames["title"])
-    desc = extract_page_description(token, chosen, pnames["desc"], fetch_blocks=True)
     slug = slugify(custom_slug or title)
 
     library_root = resolve_library_root(spark_root, cfg)
@@ -416,9 +545,12 @@ def cmd_pull(spark_root: Path, cfg: dict[str, str], token: str, selector: str, c
     idea_dir.mkdir(parents=True, exist_ok=False)
     downloaded, ext_links = download_card_assets(token, chosen, idea_dir / "assets")
 
-    today = dt.date.today().isoformat()
     is_tr = (cfg.get("LANGUAGE") or "en").lower().startswith("tr")
-    one_line_summary = re.sub(r"\s+", " ", desc).strip().replace('"', "'") if desc else title
+    primary_summary, raw_notes_md = build_raw_notes_markdown(
+        token, chosen, pnames, is_tr, downloaded=downloaded, ext_links=ext_links
+    )
+    today = dt.date.today().isoformat()
+    one_line_summary = first_sentence(primary_summary, max_len=200).replace('"', "'") if primary_summary else title.replace('"', "'")
 
     if is_tr:
         spark_content = f"""---
@@ -435,18 +567,10 @@ notion_page_id: "{chosen['id']}"
 
 > Durum akışı: `Spark` → `Grilling` → `Researching` → `Ready` → `Graduated` / `Parked` / `Killed`
 
-## Ham Kıvılcım (Notion)
+## Ham Notlar (Notion)
 
-{desc or "_Açıklama girilmemiş._"}
-"""
-        if downloaded or ext_links:
-            spark_content += "\n### Ekler\n"
-            for rel in downloaded:
-                spark_content += f"- [{Path(rel).name}]({rel})\n"
-            for lnk in ext_links:
-                spark_content += f"- {lnk}\n"
+{raw_notes_md}
 
-        spark_content += f"""
 ## 1. Vizyon
 
 <!-- Sorgu cevapları gelmeden doldurulmaz -->
@@ -486,18 +610,10 @@ notion_page_id: "{chosen['id']}"
 
 > Status flow: `Spark` → `Grilling` → `Researching` → `Ready` → `Graduated` / `Parked` / `Killed`
 
-## Raw Spark (Notion)
+## Raw Notes (Notion)
 
-{desc or "_No description provided._"}
-"""
-        if downloaded or ext_links:
-            spark_content += "\n### Attachments\n"
-            for rel in downloaded:
-                spark_content += f"- [{Path(rel).name}]({rel})\n"
-            for lnk in ext_links:
-                spark_content += f"- {lnk}\n"
+{raw_notes_md}
 
-        spark_content += f"""
 ## 1. Vision
 
 <!-- Do not fill before Step 1 grilling answers -->
@@ -540,7 +656,8 @@ def cmd_refresh(spark_root: Path, cfg: dict[str, str], token: str, slug: str) ->
         print("ERROR: NOTION_API_KEY is missing.", file=sys.stderr)
         return 1
     library_root = resolve_library_root(spark_root, cfg)
-    spark_file = library_root / "shelf" / slug / "spark.md"
+    idea_dir = library_root / "shelf" / slug
+    spark_file = idea_dir / "spark.md"
     if not spark_file.is_file():
         print(f"ERROR: Idea not found: {spark_file}", file=sys.stderr)
         return 1
@@ -552,24 +669,26 @@ def cmd_refresh(spark_root: Path, cfg: dict[str, str], token: str, slug: str) ->
         return 1
 
     pnames = get_prop_names(cfg)
+    is_tr = (cfg.get("LANGUAGE") or "en").lower().startswith("tr")
     page = notion_request(token, "GET", f"/pages/{page_id}")
-    desc = extract_page_description(token, page, pnames["desc"], fetch_blocks=True)
-    today = dt.date.today().isoformat()
-    note_heading = "## Notion Güncelleme Notu" if (cfg.get("LANGUAGE") or "en").lower().startswith("tr") else "## Notion Refresh Note"
-    block = f"\n{note_heading} ({today})\n\n{desc or '_Boş_'}\n"
+    downloaded, ext_links = download_card_assets(token, page, idea_dir / "assets")
+    _, raw_notes_md = build_raw_notes_markdown(
+        token, page, pnames, is_tr, downloaded=downloaded, ext_links=ext_links
+    )
+    heading = "## Ham Notlar (Notion)" if is_tr else "## Raw Notes (Notion)"
+    replacement = f"{heading}\n\n{raw_notes_md}\n"
 
-    if re.search(r"^##\s+(?:Notion Güncelleme Notu|Notion Refresh Note).*$", text, re.MULTILINE):
-        text = re.sub(
-            r"\n##\s+(?:Notion Güncelleme Notu|Notion Refresh Note).*?(?=\n##\s+|\n---\n|\Z)",
-            block,
-            text,
-            flags=re.DOTALL,
-        )
+    pattern = re.compile(
+        r"^##\s+(?:Ham Notlar \(Notion\)|Raw Notes \(Notion\)|Ham Kıvılcım \(Notion\)|Raw Spark \(Notion\)).*?(?=^##\s+1\.\s+|\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    if pattern.search(text):
+        text = pattern.sub(replacement + "\n", text, count=1)
     else:
-        text = text.rstrip() + "\n" + block
+        text = text.rstrip() + "\n\n" + replacement
 
     spark_file.write_text(text, encoding="utf-8")
-    print(f"Refreshed Notion description into {spark_file} (existing Vision/Lean Canvas kept intact).")
+    print(f"Refreshed Notion raw notes into {spark_file} (existing Vision/Lean Canvas kept intact).")
     return 0
 
 
@@ -667,7 +786,7 @@ def main() -> int:
     p_pull.add_argument("selector", help="1-based inbox number, exact title, or Notion page ID prefix")
     p_pull.add_argument("--slug", default=None, help="Optional custom folder slug")
 
-    p_ref = sub.add_parser("refresh", help="Manually pull latest Notion description for a shelved idea")
+    p_ref = sub.add_parser("refresh", help="Manually pull latest Notion raw notes for a shelved idea")
     p_ref.add_argument("slug", help="Idea folder slug under library/shelf/")
 
     p_sync = sub.add_parser("sync-changed", help="Sync 4 SPARK showcase properties for ideas changed in a commit")
