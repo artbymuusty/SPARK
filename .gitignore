@@ -1,0 +1,10 @@
+library/
+spark.config
+_exports/
+.DS_Store
+*.pdf
+*.pptx
+.env*
+__pycache__/
+*.pyc
+*.log

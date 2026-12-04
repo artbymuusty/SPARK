@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Detached background push to origin/main after committing in the private idea library.
+# Skips silently if offline or if no upstream remote is configured. Never blocks, never force-pushes.
+
+branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+if [[ "$branch" != "main" ]]; then
+  exit 0
+fi
+
+if ! git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+python3 - "$ROOT" <<'PY' >/dev/null 2>&1 || true
+import os
+import subprocess
+import sys
+
+root = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+log_path = os.path.join(root, ".git", "post-commit-push.log")
+with open(log_path, "wb") as logf:
+    subprocess.Popen(
+        ["git", "-C", root, "push", "origin", "main"],
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        env=env,
+        close_fds=True,
+        start_new_session=True,
+    )
+PY
+exit 0

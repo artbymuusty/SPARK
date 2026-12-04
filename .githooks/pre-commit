@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit guard for the private SPARK idea library repository.
+# Blocks SPARK system files, exports, secrets, and attachments > 5 MB, and refreshes INDEX.md.
+
+ROOT="$(git rev-parse --show-toplevel)"
+MAX_BYTES=5242880 # 5 MB
+
+while IFS= read -r -d '' file; do
+  case "$file" in
+    AGENTS.md|CLAUDE.md|GEMINI.md|.agents/*|.claude/*|_templates/*|.githooks/*|install.sh|spark.config|spark.config.example|LICENSE|CONTRIBUTING.md|SECURITY.md|*.pdf|*.pptx|*.key|.env*|*/.env*|_exports/*|*/_exports/*)
+      echo "ERROR: Forbidden file type, export, secret, or SPARK system file cannot be committed to the idea library: $file" >&2
+      exit 1
+      ;;
+  esac
+  if [[ -f "$ROOT/$file" ]]; then
+    size="$(wc -c < "$ROOT/$file" | tr -d '[:space:]')"
+    if [[ "$size" -gt "$MAX_BYTES" ]]; then
+      echo "ERROR: File exceeds the 5 MB attachment limit (${size} bytes): $file" >&2
+      exit 1
+    fi
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACM -z)
+
+# Locate sync-index.py in the parent SPARK workspace if present.
+SYNC_SCRIPT="$(cd "$ROOT/.." && pwd)/.agents/skills/spark/scripts/sync-index.py"
+if [[ -f "$SYNC_SCRIPT" ]]; then
+  python3 "$SYNC_SCRIPT" >/dev/null
+  git add "$ROOT/INDEX.md"
+fi
