@@ -57,11 +57,13 @@ Ask one question:
      - **(2) Create a new SPARK idea gallery from template**
   2. Give concise setup instructions for Notion permissions:
      1. Open `https://www.notion.so/profile/integrations` and create an **Internal Integration**.
-     2. Copy its Integration Secret, **do not paste it in chat** — you will paste it into a hidden terminal prompt in the next step.
-     3. Open your target Notion database (or parent page for option 2), click `...` → **Connections**, and connect **only** that database/page (never share unrelated pages).
+     2. Recommended capabilities: enable **Read content** and **Update content**; keep **Comments** and **User information** OFF (enable **Insert content** only if creating a new gallery).
+     3. Copy its Integration Secret, **do not paste it in chat** — run `./install.sh --notion-secret` in your terminal to save it via a hidden prompt into local `.env` (`chmod 600`).
+     4. Open your target Notion database (or parent page for option 2), click `...` → **Connections**, and connect **only** that database/page (never share unrelated pages).
   3. If **(1) existing database**:
-     - Ask for the database ID (or link) and ask **which existing property holds the idea title** (`NOTION_TITLE_PROP`) and **which holds the description** (`NOTION_DESC_PROP`).
-     - State clearly: existing cards, titles, descriptions, files, links, views, and existing properties are **never** modified or deleted; SPARK adds only its 4 tracking properties (`Spark Status`, `Library Link`, `Pitch Deck`, `Spark Updated` — localized if desired) and only after explicit user confirmation.
+     - Ask for the database ID (or link), write `NOTION_DATABASE_ID` into `spark.config`, and once `.env` has `NOTION_API_KEY`, run `./spark notion inspect` (read-only) to show the database's existing properties and card count.
+     - Ask **which existing property holds the idea title** (`NOTION_TITLE_PROP`) and **which holds the description** (`NOTION_DESC_PROP`).
+     - State clearly: existing cards, titles, descriptions, files, links, views, and existing properties are **never** modified or deleted; add the 4 SPARK tracking properties (`Spark Status`, `Shelf Link`, `Pitch Deck`, `Spark Updated` — or localized equivalents) **only** after explicit user approval using `./spark notion init-schema --confirm`.
 
 ## Step d — Run `./install.sh`
 
@@ -86,6 +88,6 @@ Ask one question:
 
 Confirm that `spark.config` exists and `library/INDEX.md` is ready, then tell the user (in their chosen `LANGUAGE`):
 
-> We're ready. Write your first idea.
+> We're ready. Write your first idea (or run `./spark inbox` to pick a card from Notion).
 
-When they share their first idea, immediately follow `.agents/skills/spark/SKILL.md` Step 1 (ask 5–7 relentless `grilling` questions before writing Vision or Business Model).
+When they share their first idea (or pick a Notion card), immediately follow `.agents/skills/spark/SKILL.md` Step 1 (ask 5–7 relentless `grilling` questions before writing Vision or Business Model).

@@ -393,7 +393,8 @@ else
   if [[ "$CFG_NOTION_ENABLED" == "true" ]]; then
     if [[ -z "$CFG_NOTION_DB_ID" ]]; then
       echo "   Notion setup: create an Internal Integration at https://www.notion.so/profile/integrations"
-      echo "   and share ONLY your target database with it (... -> Connections)."
+      echo "   Recommended capabilities: Read + Update content ON; Comments & User info OFF (+ Insert content only for a new gallery)."
+      echo "   Share ONLY your idea database with it (... -> Connections)."
       CFG_NOTION_DB_ID="$(prompt_value "   Notion database ID (leave empty if creating a new gallery later)" "")"
     fi
     if [[ -n "$CFG_NOTION_DB_ID" && -z "$CFG_NOTION_TITLE_PROP" ]]; then
