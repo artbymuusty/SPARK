@@ -50,12 +50,17 @@ SPARK uses the open `AGENTS.md` + `.agents/skills/` layout with symlinks so ever
 ```bash
 git clone https://github.com/artbymuusty/SPARK.git
 cd SPARK
-./install.sh
 ```
 
-`install.sh` safely creates your local `spark.config` (gitignored), initializes `library/` as your own separate Git repository on `main`, optionally connects your private remote, installs the library Git hooks, and generates `library/INDEX.md`. It never deletes or silently overwrites existing files.
+## Guided setup
 
-Then open **Claude Code**, **Codex**, or **Gemini CLI** inside the `SPARK` directory and pitch your first idea.
+1. Clone SPARK and open the folder in your AI agent (Claude Code, Codex, or Gemini CLI).
+2. The agent notices there is no `spark.config` and starts the setup in [`SETUP.md`](SETUP.md).
+3. It asks you, one step at a time, for: your language, your **private** GitHub repo for your idea library, and (optionally) your Notion database.
+4. Secrets never go through the chat: you paste your Notion key into a hidden terminal prompt.
+5. When setup is done, the agent says "Write your first idea" — and starts grilling you.
+
+No agent? Run `./install.sh` and answer the same questions in your terminal.
 
 ---
 
@@ -64,8 +69,9 @@ Then open **Claude Code**, **Codex**, or **Gemini CLI** inside the `SPARK` direc
 ```text
 SPARK/
 ├── AGENTS.md                       # Workshop rules (CLAUDE.md and GEMINI.md symlink here)
-├── install.sh                      # Non-destructive local installer
-├── spark.config.example            # Config template (your real spark.config is gitignored)
+├── SETUP.md                        # Agent-guided first-run setup flow
+├── install.sh                      # Non-destructive local installer (interactive or --defaults)
+├── spark.config.example            # Config template (spark.config and .env are gitignored)
 ├── _templates/                     # Markdown templates (spark, decisions, interviews, handoff, pitch-deck)
 ├── .githooks/                      # Pre-commit / post-commit hooks installed into library/
 ├── .agents/skills/                 # Selected Matt Pocock skills + custom spark workflow skill
@@ -116,6 +122,6 @@ SPARK/
 
 **SPARK**, kod yazmaya başlamadan önce ham fikirleri terminaldeki yapay zekâ ajanına (Claude Code, Codex veya Gemini CLI) acımasızca sorgulatan, kapsam sınırlarını, yalın iş modelini (Lean Canvas), en riskli varsayımları (RAT / Pre-Mortem) ve öldürme kriterlerini netleştiren Markdown tabanlı bir fikir atölyesidir.
 
-- **Kurulum:** `git clone https://github.com/artbymuusty/SPARK.git && cd SPARK && ./install.sh`
+- **Ajan rehberli kurulum:** Repoyu clone edip klasörü ajanında açtığında `spark.config` yoksa ajan [`SETUP.md`](SETUP.md) akışını başlatır; dilini, özel fikir reponu ve istersen Notion bağlantını tek tek sorarak kurar. Gizli anahtarlar sohbetten geçmez, terminalde gizli girişle yalnızca yerel `.env` dosyasına yazılır; ajansız kurmak istersen doğrudan `./install.sh` çalıştırabilirsin.
 - **Özel kütüphane:** Fikirlerin `library/` altında ayrı bir yerel (ve istersen kendi private GitHub) deposunda tutulur; bu klasör `.gitignore` içindedir ve `SPARK` reposuna asla girmez.
-- **Dil ve ayarlar:** `./install.sh` sırasında dilini (`tr`) ve klasör yollarını `spark.config` içine kaydedebilirsin; telemetri yoktur, MIT lisanslıdır.
+- **Güven ve lisans:** Telemetri yoktur, MIT lisanslıdır; ağ bağlantısı yalnızca kendi özel Git repona push için kullanılır.

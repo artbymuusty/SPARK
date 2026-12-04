@@ -1,18 +1,21 @@
 # SPARK — Local Idea Workshop Constitution
 
+> **First-Run Setup Gate:** Before doing anything else, check whether `spark.config` exists in the workspace root. If `spark.config` does **not** exist, immediately run the guided setup flow in [`SETUP.md`](SETUP.md) and do nothing else until setup finishes. Never ask for or accept API keys in chat (if a user pastes one, do not use it and tell them to rotate it in Notion).
+
 This workspace is split into two strictly separated layers:
 
-1. **SPARK System (this root directory):** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.agents/skills/`, `.claude/skills`, `_templates/`, `.githooks/`, `install.sh`, and `spark.config.example`.
+1. **SPARK System (this root directory):** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SETUP.md`, `.agents/skills/`, `.claude/skills`, `_templates/`, `.githooks/`, `install.sh`, and `spark.config.example`.
 2. **Private Idea Library (`<LIBRARY_DIR>/`, default `library/`):** A separate local (and optionally private-remote) Git repository holding `README.md`, `INDEX.md`, and `<idea-slug>/` folders. `<LIBRARY_DIR>/` is gitignored by SPARK and never committed to the SPARK repository.
 
-## Local Configuration (`spark.config`)
+## Local Configuration (`spark.config` & `.env`)
 
-Read `spark.config` at the workspace root if present (gitignored; defaults live in `spark.config.example`):
+Read `spark.config` at the workspace root (gitignored; defaults live in `spark.config.example`). Secrets such as `NOTION_API_KEY` live **only** in local `.env` (gitignored, written via `./install.sh` hidden prompt) — never read or print secret values in chat:
 
 - `LIBRARY_DIR`: Idea library path (default: `library`).
 - `PROJECTS_DIR`: Target directory for graduated projects (default: empty — ask the user before creating any project directory).
 - `LANGUAGE`: Preferred language for conversation and generated idea docs (default: `en`, or match the user's prompt language).
 - `ADDRESS_STYLE`: Preferred tone/address style (default: `neutral`).
+- `NOTION_ENABLED`, `NOTION_DATABASE_ID`, `NOTION_TITLE_PROP`, `NOTION_DESC_PROP`: Optional non-secret Notion database mapping.
 
 ## Core Guardrails
 
@@ -45,7 +48,8 @@ Read `spark.config` at the workspace root if present (gitignored; defaults live 
 ├── AGENTS.md                       # This constitution
 ├── CLAUDE.md -> AGENTS.md          # Claude Code pointer
 ├── GEMINI.md -> AGENTS.md          # Gemini CLI pointer
-├── spark.config.example            # Config template (spark.config is gitignored)
+├── SETUP.md                        # First-run guided setup instructions
+├── spark.config.example            # Config template (spark.config and .env are gitignored)
 ├── install.sh                      # Sets up library/, git hooks, and spark.config
 ├── _templates/                     # Markdown templates for ideas and decks
 ├── .githooks/                      # Hook templates installed into library/.git/hooks/

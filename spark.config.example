@@ -13,9 +13,16 @@ PROJECTS_DIR=""
 # Network is used ONLY to push your library commits to this remote. No telemetry.
 LIBRARY_REMOTE=""
 
-# Preferred language for agent conversations and generated idea docs (e.g. en, tr, de, es).
+# Preferred language for agent conversations and generated idea files (e.g. en, tr, de, es).
 # Default: en (or match the language of the user's message).
 LANGUAGE="en"
 
 # Optional address style for agent replies (default: neutral).
 ADDRESS_STYLE="neutral"
+
+# Optional Notion integration (non-secret settings only; NEVER put API keys in this file).
+# API keys belong exclusively in local .env (gitignored, entered via ./install.sh hidden prompt).
+NOTION_ENABLED="false"
+NOTION_DATABASE_ID=""
+NOTION_TITLE_PROP=""
+NOTION_DESC_PROP=""

@@ -2,14 +2,14 @@
 set -euo pipefail
 
 # Pre-commit guard for the private SPARK idea library repository.
-# Blocks SPARK system files, exports, secrets, and attachments > 5 MB, and refreshes INDEX.md.
+# Blocks SPARK system files, exports, secrets/tokens, and attachments > 5 MB, and refreshes INDEX.md.
 
 ROOT="$(git rev-parse --show-toplevel)"
 MAX_BYTES=5242880 # 5 MB
 
 while IFS= read -r -d '' file; do
   case "$file" in
-    AGENTS.md|CLAUDE.md|GEMINI.md|.agents/*|.claude/*|_templates/*|.githooks/*|install.sh|spark.config|spark.config.example|LICENSE|CONTRIBUTING.md|SECURITY.md|*.pdf|*.pptx|*.key|.env*|*/.env*|_exports/*|*/_exports/*)
+    AGENTS.md|CLAUDE.md|GEMINI.md|SETUP.md|.agents/*|.claude/*|_templates/*|.githooks/*|install.sh|spark.config|spark.config.example|LICENSE|CONTRIBUTING.md|SECURITY.md|*.pdf|*.pptx|*.key|.env*|*/.env*|_exports/*|*/_exports/*)
       echo "ERROR: Forbidden file type, export, secret, or SPARK system file cannot be committed to the idea library: $file" >&2
       exit 1
       ;;
@@ -18,6 +18,10 @@ while IFS= read -r -d '' file; do
     size="$(wc -c < "$ROOT/$file" | tr -d '[:space:]')"
     if [[ "$size" -gt "$MAX_BYTES" ]]; then
       echo "ERROR: File exceeds the 5 MB attachment limit (${size} bytes): $file" >&2
+      exit 1
+    fi
+    if grep -qE '(NOTION_API_KEY[[:space:]]*=|ntn_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN [A-Z ]*PRIVATE KEY)' "$ROOT/$file" 2>/dev/null; then
+      echo "ERROR: Potential secret or API key detected in staged file: $file" >&2
       exit 1
     fi
   fi
