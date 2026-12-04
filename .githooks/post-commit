@@ -1,31 +1,46 @@
 #!/usr/bin/env bash
-# Detached background push to origin/main after committing in the private idea library.
-# Skips silently if offline or if no upstream remote is configured. Never blocks, never force-pushes.
+# Detached background push to origin/main + optional Notion showcase sync after committing in library/.
+# Skips silently if offline or if Notion is disabled/unreachable. Never blocks, never force-pushes.
 
 branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 if [[ "$branch" != "main" ]]; then
   exit 0
 fi
 
-if ! git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
-  exit 0
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+SPARK_ROOT="$(cd "$ROOT/.." && pwd)"
+HAS_UPSTREAM=0
+if git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+  HAS_UPSTREAM=1
 fi
 
-ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-python3 - "$ROOT" <<'PY' >/dev/null 2>&1 || true
+python3 - "$ROOT" "$SPARK_ROOT" "$HAS_UPSTREAM" <<'PY' >/dev/null 2>&1 || true
 import os
 import subprocess
 import sys
 
-root = sys.argv[1]
+root, spark_root, has_upstream = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-log_path = os.path.join(root, ".git", "post-commit-push.log")
-with open(log_path, "wb") as logf:
+notion_script = os.path.join(spark_root, ".agents", "skills", "spark", "scripts", "spark-notion.py")
+
+cmd_parts = []
+if has_upstream:
+    cmd_parts.append(f'git -C "{root}" push origin main >> "{root}/.git/post-commit-push.log" 2>&1 || true')
+if os.path.isfile(notion_script):
+    cmd_parts.append(
+        f'python3 "{notion_script}" sync-changed --commit HEAD >> "{root}/.git/post-commit-notion.log" 2>&1 || true'
+    )
+
+if cmd_parts:
+    # Reset push log each run to keep it tiny
+    if has_upstream:
+        with open(os.path.join(root, ".git", "post-commit-push.log"), "wb"):
+            pass
     subprocess.Popen(
-        ["git", "-C", root, "push", "origin", "main"],
+        ["/bin/sh", "-c", " ; ".join(cmd_parts)],
         stdin=subprocess.DEVNULL,
-        stdout=logf,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         env=env,
         close_fds=True,
         start_new_session=True,

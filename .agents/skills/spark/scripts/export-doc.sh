@@ -1,28 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# On-demand export of a Markdown or Marp file to PDF or PPTX under <LIBRARY_DIR>/<idea>/_exports/ (gitignored).
-# Keeps the idea library strictly Markdown-only in Git.
+# On-demand export of a Markdown or Marp file to PDF or PPTX.
+# - Drafts always go to <LIBRARY_DIR>/shelf/<idea>/_exports/ (gitignored).
+# - Approved final pitch decks (with explicit --approve) overwrite <LIBRARY_DIR>/shelf/<idea>/pitch-deck.pdf.
 
 usage() {
   cat <<'EOF'
 Usage:
-  .agents/skills/spark/scripts/export-doc.sh <library/idea-slug/file.md> [pdf|pptx]
+  .agents/skills/spark/scripts/export-doc.sh <library/shelf/idea-slug/file.md> [pdf|pptx] [--approve]
 
 Examples:
-  .agents/skills/spark/scripts/export-doc.sh library/sample-idea/pitch-deck.md pdf
-  .agents/skills/spark/scripts/export-doc.sh library/sample-idea/pitch-deck.md pptx
-  .agents/skills/spark/scripts/export-doc.sh library/sample-idea/spark.md pdf
+  .agents/skills/spark/scripts/export-doc.sh library/shelf/sample/pitch-deck.md pdf
+  .agents/skills/spark/scripts/export-doc.sh library/shelf/sample/pitch-deck.md pptx
+  .agents/skills/spark/scripts/export-doc.sh library/shelf/sample/pitch-deck.md pdf --approve
+  .agents/skills/spark/scripts/export-doc.sh library/shelf/sample/spark.md pdf
 EOF
 }
 
-if [[ $# -lt 1 || $# -gt 2 ]]; then
+if [[ $# -lt 1 || $# -gt 3 ]]; then
   usage >&2
   exit 1
 fi
 
 INPUT="$1"
 FORMAT="${2:-pdf}"
+APPROVE=0
+if [[ "${3:-}" == "--approve" ]]; then
+  APPROVE=1
+elif [[ -n "${3:-}" ]]; then
+  echo "ERROR: Unknown option: $3" >&2
+  usage >&2
+  exit 1
+fi
 
 if [[ ! -f "$INPUT" ]]; then
   echo "ERROR: File not found: $INPUT" >&2
@@ -34,10 +44,14 @@ if [[ "$FORMAT" != "pdf" && "$FORMAT" != "pptx" ]]; then
   exit 1
 fi
 
+if [[ "$APPROVE" -eq 1 && "$FORMAT" != "pdf" ]]; then
+  echo "ERROR: Only approved pitch-deck.pdf is committed to the shelf; PPTX stays in _exports/." >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SPARK_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 
-# Read LIBRARY_DIR safely from spark.config if present (no eval/source).
 LIBRARY_DIR="library"
 if [[ -f "${SPARK_ROOT}/spark.config" ]]; then
   cfg_val="$(python3 - "${SPARK_ROOT}/spark.config" <<'PY'
@@ -68,23 +82,35 @@ if [[ "$LIBRARY_DIR" == /* ]]; then
 else
   LIBRARY_ROOT="${SPARK_ROOT}/${LIBRARY_DIR}"
 fi
+SHELF_ROOT="${LIBRARY_ROOT}/shelf"
 
 ABS_INPUT="$(cd "$(dirname "$INPUT")" && pwd)/$(basename "$INPUT")"
 STEM="$(basename "$ABS_INPUT" .md)"
 
-if [[ "$ABS_INPUT" == "${LIBRARY_ROOT}/"* ]]; then
-  REL_PATH="${ABS_INPUT#"${LIBRARY_ROOT}"/}"
+IDEA_DIR=""
+if [[ "$ABS_INPUT" == "${SHELF_ROOT}/"* ]]; then
+  REL_PATH="${ABS_INPUT#"${SHELF_ROOT}"/}"
   TOP_SEG="${REL_PATH%%/*}"
-  if [[ "$REL_PATH" == */* && -d "${LIBRARY_ROOT}/${TOP_SEG}" ]]; then
-    OUT_DIR="${LIBRARY_ROOT}/${TOP_SEG}/_exports"
-  else
-    OUT_DIR="${LIBRARY_ROOT}/_exports"
+  if [[ "$REL_PATH" == */* && -d "${SHELF_ROOT}/${TOP_SEG}" ]]; then
+    IDEA_DIR="${SHELF_ROOT}/${TOP_SEG}"
   fi
-else
-  OUT_DIR="$(dirname "$ABS_INPUT")/_exports"
 fi
 
-OUT_FILE="${OUT_DIR}/${STEM}.${FORMAT}"
+if [[ "$APPROVE" -eq 1 ]]; then
+  if [[ -z "$IDEA_DIR" ]]; then
+    echo "ERROR: --approve requires an input inside <LIBRARY_DIR>/shelf/<idea-slug>/" >&2
+    exit 1
+  fi
+  OUT_DIR="$IDEA_DIR"
+  OUT_FILE="${IDEA_DIR}/pitch-deck.pdf"
+else
+  if [[ -n "$IDEA_DIR" ]]; then
+    OUT_DIR="${IDEA_DIR}/_exports"
+  else
+    OUT_DIR="$(dirname "$ABS_INPUT")/_exports"
+  fi
+  OUT_FILE="${OUT_DIR}/${STEM}.${FORMAT}"
+fi
 mkdir -p "$OUT_DIR"
 
 CHROME_BIN=""
@@ -165,4 +191,9 @@ else
   exit 1
 fi
 
-echo "Exported (gitignored): $OUT_FILE"
+if [[ "$APPROVE" -eq 1 ]]; then
+  python3 "${SCRIPT_DIR}/sync-index.py" >/dev/null
+  echo "Published approved pitch deck PDF: $OUT_FILE"
+else
+  echo "Exported draft (gitignored): $OUT_FILE"
+fi

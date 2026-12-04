@@ -70,6 +70,7 @@ No agent? Run `./install.sh` and answer the same questions in your terminal.
 SPARK/
 ├── AGENTS.md                       # Workshop rules (CLAUDE.md and GEMINI.md symlink here)
 ├── SETUP.md                        # Agent-guided first-run setup flow
+├── spark                           # CLI helper (inbox, index, export, notion)
 ├── install.sh                      # Non-destructive local installer (interactive or --defaults)
 ├── spark.config.example            # Config template (spark.config and .env are gitignored)
 ├── _templates/                     # Markdown templates (spark, decisions, interviews, handoff, pitch-deck)
@@ -77,19 +78,25 @@ SPARK/
 ├── .agents/skills/                 # Selected Matt Pocock skills + custom spark workflow skill
 └── library/                        # YOUR PRIVATE IDEA LIBRARY (gitignored — NEVER enters SPARK)
     ├── README.md
-    ├── INDEX.md                    # Auto-generated from every spark.md status
-    └── <idea-slug>/
-        ├── spark.md
-        ├── decisions.md
-        ├── research/
-        ├── interviews.md
-        ├── assets/                 # Optional attachments (<= 5 MB each)
-        ├── _exports/               # On-demand PDF/PPTX exports (gitignored)
-        ├── handoff.md
-        └── pitch-deck.md
+    ├── INDEX.md                    # Auto-generated grouped clickable table
+    └── shelf/
+        └── <idea-slug>/
+            ├── spark.md
+            ├── decisions.md
+            ├── research/
+            ├── interviews.md
+            ├── assets/             # Optional attachments (<= 5 MB each)
+            ├── _exports/           # Draft PDF/PPTX exports (gitignored)
+            ├── handoff.md
+            ├── pitch-deck.md
+            └── pitch-deck.pdf      # Committed only after explicit approval (<= 15 MB)
 ```
 
-> **Privacy Boundary:** `library/` is your separate private Git repository and is listed in `.gitignore`. Your ideas, `spark.config`, and `_exports/` never enter the public `SPARK` repository.
+> **Privacy Boundary:** `library/` is your separate private Git repository and is listed in `.gitignore`. Your ideas, `spark.config`, `.env`, and `_exports/` never enter the public `SPARK` repository.
+
+### Optional Notion Integration
+
+Put your Notion database ID in `spark.config` and your integration secret in local `.env` (via `./install.sh --notion-secret`). Existing Notion cards, titles, descriptions, files, and views are never modified: `./spark inbox` lists unshelved cards one at a time without bulk-pulling, and `library`'s `post-commit` hook syncs only SPARK's 4 tracking properties (status, shelf link, approved pitch deck link, updated date) back to Notion.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate <LIBRARY_DIR>/INDEX.md from every <LIBRARY_DIR>/<idea>/spark.md status field."""
+"""Regenerate <LIBRARY_DIR>/INDEX.md from every <LIBRARY_DIR>/shelf/<idea>/spark.md status field."""
 
 from __future__ import annotations
 
@@ -18,15 +18,8 @@ VALID_STATUSES = [
     "Killed",
 ]
 
-SORT_ORDER = {
-    "Ready": 0,
-    "Researching": 1,
-    "Grilling": 2,
-    "Spark": 3,
-    "Parked": 4,
-    "Graduated": 5,
-    "Killed": 6,
-}
+ACTIVE_ORDER = ["Ready", "Researching", "Grilling", "Spark"]
+ARCHIVE_ORDER = ["Graduated", "Parked", "Killed"]
 
 IGNORED_DIRS = {"_exports", "_templates", ".git"}
 
@@ -105,37 +98,61 @@ def extract_status(text: str, fm: dict[str, str]) -> str:
     return ""
 
 
-def count_research_queue(text: str) -> tuple[int, int]:
-    section = re.search(
-        r"^##\s+4\.\s+(?:Research Queue|Araştırma Kuyruğu).*?(?=^##\s+|\Z)",
-        text,
-        re.MULTILINE | re.DOTALL,
-    )
-    if not section:
-        return 0, 0
-    done = len(re.findall(r"^\s*-\s+\[[xX]\]", section.group(0), re.MULTILINE))
-    todo = len(re.findall(r"^\s*-\s+\[ \]", section.group(0), re.MULTILINE))
-    return done, done + todo
-
-
 def escape_cell(value: str) -> str:
-    return value.replace("|", "\\|").replace("\n", " ").strip() or "-"
+    cleaned = re.sub(r"\s+", " ", value).replace("|", "\\|").strip()
+    return cleaned or "—"
+
+
+def truncate_summary(value: str, max_len: int = 120) -> str:
+    cleaned = re.sub(r"\s+", " ", value).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def render_table(rows: list[dict[str, str]], is_tr: bool) -> list[str]:
+    if is_tr:
+        header = "| Fikir | Durum | Özet | Dosyalar | Pitch Deck | Güncelleme |"
+        folder_label = "klasör"
+    else:
+        header = "| Idea | Status | Summary | Files | Pitch Deck | Updated |"
+        folder_label = "folder"
+
+    out = [header, "| :--- | :--- | :--- | :---: | :---: | :---: |"]
+    for rec in rows:
+        idea_link = f"[{escape_cell(rec['title'])}](shelf/{rec['slug']}/spark.md)"
+        files_link = f"[{folder_label}](shelf/{rec['slug']}/)"
+        deck_cell = (
+            f"[PDF](shelf/{rec['slug']}/pitch-deck.pdf)"
+            if rec["has_pdf"]
+            else "—"
+        )
+        summary_cell = escape_cell(truncate_summary(rec["summary"]))
+        out.append(
+            f"| {idea_link} | `{rec['status']}` | {summary_cell} | "
+            f"{files_link} | {deck_cell} | {escape_cell(rec['updated'])} |"
+        )
+    return out
 
 
 def main() -> int:
     spark_root = Path(__file__).resolve().parents[4]
     config = load_spark_config(spark_root)
     library_root = resolve_library_root(spark_root, config)
-    lang = (config.get("LANGUAGE") or "en").lower()
+    shelf_root = library_root / "shelf"
+    is_tr = (config.get("LANGUAGE") or "en").lower().startswith("tr")
 
     if not library_root.is_dir():
         print(f"ERROR: Library directory not found: {library_root}", file=sys.stderr)
         return 1
 
-    records: list[dict[str, str]] = []
-    errors: list[str] = []
+    shelf_root.mkdir(parents=True, exist_ok=True)
 
-    for child in sorted(library_root.iterdir()):
+    grouped: dict[str, list[dict[str, str]]] = {s: [] for s in VALID_STATUSES}
+    errors: list[str] = []
+    total_count = 0
+
+    for child in sorted(shelf_root.iterdir()):
         if not child.is_dir():
             continue
         if child.name.startswith(".") or child.name in IGNORED_DIRS:
@@ -149,61 +166,56 @@ def main() -> int:
         status = extract_status(text, fm)
         if status not in VALID_STATUSES:
             errors.append(
-                f"{child.name}/spark.md: invalid or missing status ({status!r}); "
+                f"shelf/{child.name}/spark.md: invalid or missing status ({status!r}); "
                 f"expected one of: {', '.join(VALID_STATUSES)}"
             )
             continue
 
         title = fm.get("idea") or fm.get("fikir") or extract_title(text, child.name)
-        summary = fm.get("summary") or fm.get("ozet") or "-"
+        summary = fm.get("summary") or fm.get("ozet") or "—"
         updated = (
             fm.get("updated")
             or fm.get("guncelleme")
             or fm.get("created")
             or fm.get("olusturma")
-            or "-"
+            or "—"
         )
-        done, total = count_research_queue(text)
-        queue_str = f"{done}/{total}" if total > 0 else "-"
+        has_pdf = (child / "pitch-deck.pdf").is_file()
 
-        records.append(
+        grouped[status].append(
             {
                 "slug": child.name,
                 "title": title,
                 "status": status,
-                "queue": queue_str,
-                "updated": updated,
                 "summary": summary,
+                "updated": updated,
+                "has_pdf": has_pdf,
             }
         )
+        total_count += 1
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    records.sort(key=lambda r: (SORT_ORDER[r["status"]], r["slug"].lower()))
+    for status in VALID_STATUSES:
+        grouped[status].sort(key=lambda r: (r["updated"], r["slug"].lower()), reverse=True)
 
-    counts = {s: 0 for s in VALID_STATUSES}
-    for rec in records:
-        counts[rec["status"]] += 1
-
-    if lang.startswith("tr"):
+    if is_tr:
         header_comment = "<!-- OTOMATIK URETILIR - ELLE DUZENLEMEYIN -->"
         title_line = "# Fikir İndeksi"
-        subtitle = "> Her fikir klasöründeki `spark.md` durum alanından otomatik üretilir."
+        subtitle = "> Her `shelf/<fikir-adi>/spark.md` dosyasındaki durum alanından otomatik üretilir."
         summary_h = "## Özet"
-        ideas_h = "## Fikirler"
-        empty_msg = "_Henüz kayıtlı fikir yok._"
-        table_head = "| Fikir | Durum | Kuyruk | Güncelleme | Özet |"
+        empty_msg = "_Rafta henüz kayıtlı fikir yok._"
+        archive_h = "## Arşiv"
     else:
         header_comment = "<!-- AUTO-GENERATED - DO NOT EDIT BY HAND -->"
         title_line = "# Idea Index"
-        subtitle = "> Auto-generated from each idea folder's `spark.md` status field."
+        subtitle = "> Auto-generated from each `shelf/<idea-slug>/spark.md` status field."
         summary_h = "## Summary"
-        ideas_h = "## Ideas"
-        empty_msg = "_No ideas recorded yet._"
-        table_head = "| Idea | Status | Queue | Updated | Summary |"
+        empty_msg = "_No ideas on the shelf yet._"
+        archive_h = "## Archive"
 
     lines: list[str] = [
         header_comment,
@@ -214,27 +226,32 @@ def main() -> int:
         "",
         summary_h,
         "",
-        " · ".join(f"**{s}:** {counts[s]}" for s in VALID_STATUSES),
-        "",
-        ideas_h,
+        " · ".join(f"**{s}:** {len(grouped[s])}" for s in VALID_STATUSES),
         "",
     ]
 
-    if not records:
+    if total_count == 0:
         lines.append(empty_msg)
     else:
-        lines.extend([table_head, "| :--- | :--- | :---: | :---: | :--- |"])
-        for rec in records:
-            link = f"[{escape_cell(rec['title'])}]({rec['slug']}/spark.md)"
-            lines.append(
-                f"| {link} | `{rec['status']}` | {rec['queue']} | "
-                f"{escape_cell(rec['updated'])} | {escape_cell(rec['summary'])} |"
-            )
+        for status in ACTIVE_ORDER:
+            if grouped[status]:
+                lines.extend([f"## {status}", ""])
+                lines.extend(render_table(grouped[status], is_tr))
+                lines.append("")
 
-    lines.append("")
+        archive_rows: list[dict[str, str]] = []
+        for status in ARCHIVE_ORDER:
+            archive_rows.extend(grouped[status])
+        if archive_rows:
+            lines.extend([archive_h, ""])
+            lines.extend(render_table(archive_rows, is_tr))
+            lines.append("")
+
+    if lines[-1] != "":
+        lines.append("")
     index_path = library_root / "INDEX.md"
     index_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Updated {index_path} ({len(records)} ideas).")
+    print(f"Updated {index_path} ({total_count} ideas).")
     return 0
 
 

@@ -5,6 +5,7 @@ created: YYYY-MM-DD
 updated: YYYY-MM-DD
 summary: "<one-sentence raw spark>"
 project: "" # Populated only when Graduated
+notion_page_id: "" # Optional Notion card ID when pulled from inbox
 ---
 
 # <Idea Name>

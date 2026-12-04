@@ -2,27 +2,52 @@
 set -euo pipefail
 
 # Pre-commit guard for the private SPARK idea library repository.
-# Blocks SPARK system files, exports, secrets/tokens, and attachments > 5 MB, and refreshes INDEX.md.
+# - Blocks SPARK system files, drafts (_exports/), PPTX, secrets/tokens, and non-approved PDFs.
+# - Allows shelf/<idea-slug>/pitch-deck.pdf up to 15 MB; all other files max 5 MB.
+# - Automatically regenerates and stages INDEX.md.
 
 ROOT="$(git rev-parse --show-toplevel)"
-MAX_BYTES=5242880 # 5 MB
+MAX_BYTES=5242880        # 5 MB for standard assets/files
+MAX_DECK_BYTES=15728640  # 15 MB for approved shelf/*/pitch-deck.pdf
 
 while IFS= read -r -d '' file; do
+  # Check approved pitch deck exception: strictly shelf/<slug>/pitch-deck.pdf (no nested paths)
+  is_approved_deck=0
+  if [[ "$file" =~ ^shelf/[^/]+/pitch-deck\.pdf$ ]]; then
+    is_approved_deck=1
+  fi
+
   case "$file" in
-    AGENTS.md|CLAUDE.md|GEMINI.md|SETUP.md|.agents/*|.claude/*|_templates/*|.githooks/*|install.sh|spark.config|spark.config.example|LICENSE|CONTRIBUTING.md|SECURITY.md|*.pdf|*.pptx|*.key|.env*|*/.env*|_exports/*|*/_exports/*)
+    AGENTS.md|CLAUDE.md|GEMINI.md|SETUP.md|.agents/*|.claude/*|_templates/*|.githooks/*|install.sh|spark|spark.config|spark.config.example|LICENSE|CONTRIBUTING.md|SECURITY.md|*.pptx|*.key|.env*|*/.env*|_exports/*|*/_exports/*)
       echo "ERROR: Forbidden file type, export, secret, or SPARK system file cannot be committed to the idea library: $file" >&2
       exit 1
       ;;
+    *.pdf)
+      if [[ "$is_approved_deck" -ne 1 ]]; then
+        echo "ERROR: Only approved shelf/<idea-slug>/pitch-deck.pdf may be committed; keep other PDFs in _exports/ or assets links: $file" >&2
+        exit 1
+      fi
+      ;;
   esac
+
   if [[ -f "$ROOT/$file" ]]; then
     size="$(wc -c < "$ROOT/$file" | tr -d '[:space:]')"
-    if [[ "$size" -gt "$MAX_BYTES" ]]; then
-      echo "ERROR: File exceeds the 5 MB attachment limit (${size} bytes): $file" >&2
+    if [[ "$is_approved_deck" -eq 1 ]]; then
+      if [[ "$size" -gt "$MAX_DECK_BYTES" ]]; then
+        echo "ERROR: Approved pitch-deck.pdf exceeds 15 MB limit (${size} bytes): $file" >&2
+        exit 1
+      fi
+    elif [[ "$size" -gt "$MAX_BYTES" ]]; then
+      echo "ERROR: File exceeds 5 MB attachment limit (${size} bytes): $file" >&2
       exit 1
     fi
-    if grep -qE '(NOTION_API_KEY[[:space:]]*=|ntn_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN [A-Z ]*PRIVATE KEY)' "$ROOT/$file" 2>/dev/null; then
-      echo "ERROR: Potential secret or API key detected in staged file: $file" >&2
-      exit 1
+
+    # Skip binary PDF content grep; scan text/markdown/config files for leaked keys/IDs
+    if [[ "$is_approved_deck" -ne 1 ]]; then
+      if grep -qE '(NOTION_API_KEY[[:space:]]*=|NOTION_DATABASE_ID[[:space:]]*=|ntn_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN [A-Z ]*PRIVATE KEY)' "$ROOT/$file" 2>/dev/null; then
+        echo "ERROR: Potential secret or Notion credential detected in staged file: $file" >&2
+        exit 1
+      fi
     fi
   fi
 done < <(git diff --cached --name-only --diff-filter=ACM -z)

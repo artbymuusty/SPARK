@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Lightweight CLI entrypoint for SPARK workspace utilities.
+
+SPARK_ROOT="$(cd "$(dirname "$0")" && pwd)"
+SCRIPTS="${SPARK_ROOT}/.agents/skills/spark/scripts"
+
+usage() {
+  cat <<'EOF'
+Usage: ./spark <command> [args]
+
+Commands:
+  inbox                         List unshelved Notion cards (read-only)
+  inbox --pull <id|#|title>     Pull ONE chosen card into library/shelf/<slug>/
+  inbox --refresh <slug>        Refresh Notion description for an existing idea
+  index                         Regenerate library/INDEX.md
+  export <file.md> [pdf|pptx] [--approve]
+                                Export draft to _exports/ (or approved pitch-deck.pdf with --approve)
+  notion inspect                Inspect configured Notion database (read-only)
+  notion init-schema --confirm  Add the 4 SPARK tracking properties to Notion database
+  notion sync                   Sync changed shelf ideas' 4 SPARK fields to Notion
+EOF
+}
+
+if [[ $# -lt 1 ]]; then
+  usage >&2
+  exit 1
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+  inbox)
+    if [[ $# -eq 0 ]]; then
+      exec python3 "${SCRIPTS}/spark-notion.py" inbox
+    elif [[ "$1" == "--pull" ]]; then
+      shift
+      exec python3 "${SCRIPTS}/spark-notion.py" pull "$@"
+    elif [[ "$1" == "--refresh" ]]; then
+      shift
+      exec python3 "${SCRIPTS}/spark-notion.py" refresh "$@"
+    else
+      echo "ERROR: Unknown inbox option: $1" >&2
+      usage >&2
+      exit 1
+    fi
+    ;;
+  index)
+    exec python3 "${SCRIPTS}/sync-index.py" "$@"
+    ;;
+  export)
+    exec "${SCRIPTS}/export-doc.sh" "$@"
+    ;;
+  notion)
+    if [[ $# -lt 1 ]]; then
+      usage >&2
+      exit 1
+    fi
+    sub="$1"
+    shift
+    case "$sub" in
+      inspect) exec python3 "${SCRIPTS}/spark-notion.py" inspect "$@" ;;
+      init-schema) exec python3 "${SCRIPTS}/spark-notion.py" init-schema "$@" ;;
+      sync) exec python3 "${SCRIPTS}/spark-notion.py" sync-changed "$@" ;;
+      *)
+        echo "ERROR: Unknown notion subcommand: $sub" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "ERROR: Unknown command: $cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

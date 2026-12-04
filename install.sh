@@ -441,8 +441,11 @@ ensure_symlink "${SPARK_ROOT}/CLAUDE.md" "AGENTS.md"
 ensure_symlink "${SPARK_ROOT}/GEMINI.md" "AGENTS.md"
 ensure_symlink "${SPARK_ROOT}/.claude/skills" "../.agents/skills"
 
-# Initialize private idea library directory
-mkdir -p "$LIBRARY_PATH"
+# Initialize private idea library directory and shelf/
+mkdir -p "${LIBRARY_PATH}/shelf"
+if [[ ! -f "${LIBRARY_PATH}/shelf/.gitkeep" ]]; then
+  : > "${LIBRARY_PATH}/shelf/.gitkeep"
+fi
 if [[ ! -d "${LIBRARY_PATH}/.git" ]]; then
   git -C "$LIBRARY_PATH" init -b main >/dev/null
   echo "Initialized private Git repository in ${LIBRARY_PATH} (branch: main)."
@@ -456,6 +459,7 @@ if [[ ! -f "${LIBRARY_PATH}/.gitignore" ]]; then
 .DS_Store
 _exports/
 *.pdf
+!shelf/*/pitch-deck.pdf
 *.pptx
 *.key
 .env*
@@ -520,8 +524,10 @@ for hook_name in pre-commit post-commit; do
 done
 
 # Generate initial library INDEX.md
-chmod +x "${SPARK_ROOT}/.agents/skills/spark/scripts/sync-index.py" \
-  "${SPARK_ROOT}/.agents/skills/spark/scripts/export-doc.sh"
+chmod +x "${SPARK_ROOT}/spark" \
+  "${SPARK_ROOT}/.agents/skills/spark/scripts/sync-index.py" \
+  "${SPARK_ROOT}/.agents/skills/spark/scripts/export-doc.sh" \
+  "${SPARK_ROOT}/.agents/skills/spark/scripts/spark-notion.py"
 python3 "${SPARK_ROOT}/.agents/skills/spark/scripts/sync-index.py"
 
 cat <<EOF
